@@ -20,36 +20,6 @@ register_module :: (L: *Lua.lua_State, mod_name: string, funcs: [] Lua_Reg) {
 // window.*
 // ============================================================
 
-// window.create(width, height, title, fps?) -> bool
-lua_window_create :: (L: *Lua.lua_State) -> s32 #c_call {
-    push_context {
-        w     := cast(int) Lua.luaL_checkinteger(L, 1);
-        h     := cast(int) Lua.luaL_checkinteger(L, 2);
-        title := Lua.check_string(L, 3);
-        fps   := cast(s64) Lua.luaL_optinteger(L, 4, DEFAULT_TARGET_FPS);
-
-        win, ok := create_cwindow(w, h, title, fps = fps);
-        if ok {
-            g_win = win;
-            g_win_open = true;
-            Simp.set_render_target(g_win.window, .LEFT_HANDED);
-        }
-        Lua.push_bool(L, ok);
-    }
-    return 1;
-}
-
-// window.destroy()
-lua_window_destroy :: (L: *Lua.lua_State) -> s32 #c_call {
-    push_context {
-        if g_win_open {
-            destroy_cwindow(*g_win);
-            g_win_open = false;
-        }
-    }
-    return 0;
-}
-
 // window.close()
 lua_window_close :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
@@ -58,41 +28,16 @@ lua_window_close :: (L: *Lua.lua_State) -> s32 #c_call {
     return 0;
 }
 
-// window.should_close() -> bool
-lua_window_should_close :: (L: *Lua.lua_State) -> s32 #c_call {
-    push_context {
-        Lua.push_bool(L, !g_win_open || g_win.quit);
-    }
-    return 1;
-}
-
-// window.update()
-lua_window_update :: (L: *Lua.lua_State) -> s32 #c_call {
-    push_context {
-        if g_win_open update(*g_win);
-        reset_temporary_storage();
-    }
-    return 0;
-}
-
-// window.begin_drawing(r?, g?, b?, a?)
-lua_window_begin_drawing :: (L: *Lua.lua_State) -> s32 #c_call {
+// window.clear(r?, g?, b?, a?)  -- call inside draw(); the frame itself is begun/ended by Jai
+lua_window_clear :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         if g_win_open {
             r := cast(float) Lua.luaL_optnumber(L, 1, 0.0);
             g := cast(float) Lua.luaL_optnumber(L, 2, 0.0);
             b := cast(float) Lua.luaL_optnumber(L, 3, 0.0);
             a := cast(float) Lua.luaL_optnumber(L, 4, 0.0);
-            begin_drawing(*g_win, r, g, b, a);
+            Simp.clear_render_target(r, g, b, a);
         }
-    }
-    return 0;
-}
-
-// window.end_drawing()
-lua_window_end_drawing :: (L: *Lua.lua_State) -> s32 #c_call {
-    push_context {
-        if g_win_open end_drawing(*g_win);
     }
     return 0;
 }
@@ -373,13 +318,8 @@ lua_clipboard_set :: (L: *Lua.lua_State) -> s32 #c_call {
 
 window_bindings_register :: (L: *Lua.lua_State) {
     register_module(L, "window", .[
-            .{ "create",              lua_window_create },
-            .{ "destroy",             lua_window_destroy },
             .{ "close",               lua_window_close },
-            .{ "should_close",        lua_window_should_close },
-            .{ "update",              lua_window_update },
-            .{ "begin_drawing",       lua_window_begin_drawing },
-            .{ "end_drawing",         lua_window_end_drawing },
+            .{ "clear",               lua_window_clear },
             .{ "set_ewmh_type",       lua_window_set_ewmh_type },
             .{ "set_fps",             lua_window_set_fps },
             .{ "get_fps",             lua_window_get_fps },

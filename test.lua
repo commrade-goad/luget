@@ -1,21 +1,25 @@
-local ok = window.create(800, 600, "lua + jai window", 60)
-if not ok then
-    print("failed to create window")
-    return
+-- Callbacks are called by the Jai host. Save this file while the app runs to hot reload it.
+-- Globals survive reloads, so guard persistent data like this:
+state = state or { t = 0 }
+
+function init()
+    window.set_ewmh_type("normal")
+    window.set_size(1280, 720)
 end
 
-window.set_ewmh_type("normal")
-window.set_size(1280, 720)
+function on_reload()
+    print("script reloaded, t =", state.t)
+end
 
-while not window.should_close() do
-    window.update()
+function update(dt)
+    state.t = state.t + dt
 
     if key.is_pressed("escape") then
         window.close()
     end
 
     if key.is_pressed("c") then
-        clipboard.set("hello from luaji")
+        clipboard.set("hello from luajit")
     end
 
     if mouse.is_pressed("left") then
@@ -23,8 +27,16 @@ while not window.should_close() do
         print("click", mx, my)
     end
 
-    window.begin_drawing(0.11, 0.11, 0.11, 1.0)
-    window.end_drawing()
+    local text = key.get_text()
+    if text ~= "" then
+        print("typed", text)
+    end
 end
 
-window.destroy()
+function draw()
+    window.clear(0.11, 0.11, 0.11, 1.0)
+end
+
+function shutdown()
+    print("bye")
+end
