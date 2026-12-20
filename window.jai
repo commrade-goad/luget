@@ -1,5 +1,12 @@
 DEFAULT_TARGET_FPS :: 60;
 
+Monitor :: struct {
+    x, y, w, h: s32;
+    mm_w, mm_h: s32;
+    primary:    bool;
+    name:       string;
+}
+
 CWindow :: struct {
     display:    *Display;
     window:     Window;
@@ -9,10 +16,11 @@ CWindow :: struct {
     xim:        XIM;   // input method, null when the machine has none
     xic:        XIC;   // input context, needed for Xutf8LookupString
 
+    x:          s64;
+    y:          s64;
     width:      s64;
     height:     s64;
-    fps:        s64;
-    start_time: float64;
+    focused:    bool;
     quit:       bool;
 
     mouse_x:        s32;
@@ -66,6 +74,138 @@ Rect :: struct {
     x, y, w, h: s32;
 }
 
+// ============================================================
+// libc / XRandR (runtime-loaded so no libXrandr-dev needed)
+// ============================================================
+
+libc :: #system_library "libc";
+setlocale :: (category: s32, locale: *u8) -> *u8 #foreign libc;
+dlopen    :: (filename: *u8, flags: s32) -> *void #foreign libc;
+dlsym     :: (handle: *void, symbol: *u8) -> *void #foreign libc;
+LC_CTYPE  :: 0; // glibc value
+RTLD_LAZY :: 1;
+
+// Exact LP64 x86_64 layout from <X11/extensions/Xrandr.h>
+XRRMonitorInfo :: struct {
+    name:      Atom;
+    primary:   s32;
+    automatic: s32;
+    noutput:   s32;
+    x:         s32;
+    y:         s32;
+    width:     s32;
+    height:    s32;
+    mwidth:    s32;
+    mheight:   s32;
+    outputs:   *u64;
+}
+
+XRRQueryExtension_Fn :: #type (dpy: *Display, event_base: *s32, error_base: *s32) -> s32 #c_call;
+XRRQueryVersion_Fn   :: #type (dpy: *Display, major: *s32, minor: *s32) -> s32 #c_call;
+XRRGetMonitors_Fn    :: #type (dpy: *Display, window: Window, get_active: s32, nmonitors: *s32) -> *XRRMonitorInfo #c_call;
+XRRFreeMonitors_Fn   :: #type (monitors: *XRRMonitorInfo) -> void #c_call;
+
+g_xrandr_checked:         bool;
+g_xrandr_handle:          *void; // kept open for process lifetime (libX11 extension hooks)
+g_xrr_query_extension:    XRRQueryExtension_Fn;
+g_xrr_query_version:      XRRQueryVersion_Fn;
+g_xrr_get_monitors:       XRRGetMonitors_Fn;
+g_xrr_free_monitors:      XRRFreeMonitors_Fn;
+
+ensure_x_display :: () -> *Display {
+    if !x_global_display {
+        x_global_display = XOpenDisplay(null);
+    }
+    return x_global_display;
+}
+
+ensure_xrandr_loaded :: () -> bool {
+    if !g_xrandr_checked {
+        g_xrandr_checked = true;
+        g_xrandr_handle = dlopen("libXrandr.so.2", RTLD_LAZY);
+        if g_xrandr_handle {
+            g_xrr_query_extension = cast(XRRQueryExtension_Fn) dlsym(g_xrandr_handle, "XRRQueryExtension");
+            g_xrr_query_version   = cast(XRRQueryVersion_Fn)   dlsym(g_xrandr_handle, "XRRQueryVersion");
+            g_xrr_get_monitors    = cast(XRRGetMonitors_Fn)    dlsym(g_xrandr_handle, "XRRGetMonitors");
+            g_xrr_free_monitors   = cast(XRRFreeMonitors_Fn)   dlsym(g_xrandr_handle, "XRRFreeMonitors");
+        }
+    }
+    return g_xrr_query_extension != null && g_xrr_query_version != null &&
+           g_xrr_get_monitors != null && g_xrr_free_monitors != null;
+}
+
+get_monitors :: (allocator := temp) -> [] Monitor {
+    result: [..] Monitor;
+    result.allocator = allocator;
+
+    display := ensure_x_display();
+    if !display return result;
+
+    screen := XDefaultScreen(display);
+    root   := XRootWindow(display, screen);
+
+    if ensure_xrandr_loaded() {
+        ev_base, err_base: s32;
+        if g_xrr_query_extension(display, *ev_base, *err_base) != 0 {
+            major, minor: s32;
+            if g_xrr_query_version(display, *major, *minor) != 0 && (major > 1 || (major == 1 && minor >= 5)) {
+                nmonitors: s32;
+                infos := g_xrr_get_monitors(display, root, 1, *nmonitors);
+                if infos && nmonitors > 0 {
+                    defer g_xrr_free_monitors(infos);
+                    for i: 0..nmonitors - 1 {
+                        info := infos[i];
+                        m: Monitor;
+                        m.x       = info.x;
+                        m.y       = info.y;
+                        m.w       = info.width;
+                        m.h       = info.height;
+                        m.mm_w    = info.mwidth;
+                        m.mm_h    = info.mheight;
+                        m.primary = info.primary != 0;
+
+                        name_ptr := XGetAtomName(display, info.name);
+                        if name_ptr {
+                            defer XFree(name_ptr);
+                            m.name = copy_string(to_string(name_ptr),, allocator);
+                        } else {
+                            m.name = copy_string("unknown",, allocator);
+                        }
+                        array_add(*result, m);
+                    }
+                    return result;
+                }
+            }
+        }
+    }
+
+    // Fallback: single logical screen
+    array_add(*result, Monitor.{
+        x       = 0,
+        y       = 0,
+        w       = XDisplayWidth(display, screen),
+        h       = XDisplayHeight(display, screen),
+        mm_w    = 0,
+        mm_h    = 0,
+        primary = true,
+        name    = copy_string("default",, allocator),
+    });
+    return result;
+}
+
+get_primary_monitor :: (allocator := temp) -> Monitor, bool {
+    monitors := get_monitors(allocator);
+    if monitors.count == 0 return .{}, false;
+    for m: monitors {
+        if m.primary return m, true;
+    }
+    return monitors[0], true;
+}
+
+// ============================================================
+// Window lifecycle
+// ============================================================
+
 create_cwindow :: (
     width: int,
     height: int,
@@ -74,15 +214,12 @@ create_cwindow :: (
     y := 0,
     parent: Window = 0,
     wanted_msaa: s32 = 0,
-    fps := DEFAULT_TARGET_FPS
+    override_redirect := false
 ) -> CWindow, bool {
     win: CWindow;
     if width <= 0 || height <= 0 || width > 0x7fffffff || height > 0x7fffffff return win, false;
 
-    if !x_global_display {
-        x_global_display = XOpenDisplay(null);
-    }
-    display := x_global_display;
+    display := ensure_x_display();
     if !display return win, false;
 
     screen := XDefaultScreen(display);
@@ -143,6 +280,12 @@ create_cwindow :: (
                               ButtonReleaseMask | PointerMotionMask |
                               StructureNotifyMask | FocusChangeMask | ExposureMask;
 
+    valuemask: u64 = CWColormap | CWBorderPixel | CWBackPixel | CWEventMask;
+    if override_redirect {
+        native.override_redirect = 1;
+        valuemask |= CWOverrideRedirect;
+    }
+
     actual_parent := ifx parent != 0 then parent else root;
 
     window := XCreateWindow(
@@ -156,7 +299,7 @@ create_cwindow :: (
         selected.depth,
         InputOutput,
         selected.visual,
-        CWColormap | CWBorderPixel | CWBackPixel | CWEventMask,
+        valuemask,
         *native
     );
     if window == 0 {
@@ -173,6 +316,8 @@ create_cwindow :: (
         return win, false;
     }
 
+    // Position before mapping so the window manager never shows a frame at (0, 0).
+    XMoveWindow(display, window, cast(s32) x, cast(s32) y);
     XMapWindow(display, window);
     XFlush(display);
 
@@ -180,12 +325,12 @@ create_cwindow :: (
     win.window     = window;
     win.colormap   = colormap;
     win.close_atom = close_atom;
+    win.x          = x;
+    win.y          = y;
     win.width      = width;
     win.height     = height;
-    win.fps        = fps;
-    win.start_time = seconds_since_init();
 
-    // subscribe to some x11 event so we get the stacking clients info
+    // Subscribe to root events once/idempotently so stacking updates fire for every window
     root_attr: XWindowAttributes;
     if XGetWindowAttributes(display, root, *root_attr) != 0 {
         XSelectInput(display, root, root_attr.your_event_mask | SubstructureNotifyMask);
@@ -200,14 +345,10 @@ create_cwindow :: (
     return win, true;
 }
 
-libc :: #system_library "libc";
-setlocale :: (category: s32, locale: *u8) -> *u8 #foreign libc;
-LC_CTYPE :: 0; // glibc value
-
 // Opens an X input method + context so key presses can be turned into UTF-8 text.
-// If anything fails, xim/xic stay null and update() falls back to Latin-1 XLookupString.
+// If anything fails, xim/xic stay null and poll_events() falls back to Latin-1 XLookupString.
 init_text_input :: (win: *CWindow) {
-    setlocale(LC_CTYPE, "");  // XIM needs the C locale to follow LANG/LC_*; harmless if already set
+    setlocale(LC_CTYPE, "");
     if XSupportsLocale() == 0 return;
     XSetLocaleModifiers("");
 
@@ -224,7 +365,6 @@ init_text_input :: (win: *CWindow) {
         return;
     }
 
-    // Let the input method ask for the extra events it needs
     im_events: u64;
     if XGetICValues(xic, XNFilterEvents, *im_events, cast(*void) null) == null && im_events != 0 {
         attr: XWindowAttributes;
@@ -257,6 +397,24 @@ destroy_cwindow :: (win: *CWindow) {
     array_free(win.keys_pressed);
     array_free(win.keys_released);
     array_free(win.text_input);
+    XFlush(win.display);
+}
+
+show_window :: (win: *CWindow) {
+    if !win.display || !win.window return;
+    XMapWindow(win.display, win.window);
+    XFlush(win.display);
+}
+
+hide_window :: (win: *CWindow) {
+    if !win.display || !win.window return;
+    XUnmapWindow(win.display, win.window);
+    XFlush(win.display);
+}
+
+set_window_title :: (win: *CWindow, title: string) {
+    if !win.display || !win.window return;
+    XStoreName(win.display, win.window, temp_c_string(title));
     XFlush(win.display);
 }
 
@@ -316,50 +474,94 @@ set_ewmh_window_type :: (win: *CWindow, types: EWMH_Window_Type) {
     XFlush(win.display);
 }
 
-update :: (win: *CWindow) {
-    win.mouse_pressed = .[false, false, false];
-    win.wheel_delta   = 0;
-    array_reset_keeping_memory(*win.keys_pressed);
-    array_reset_keeping_memory(*win.keys_released);
-    array_reset_keeping_memory(*win.text_input);
+// ============================================================
+// Shared multi-window event pump
+// ============================================================
+
+find_window_by_xid :: (windows: [] *CWindow, xid: Window) -> *CWindow {
+    for win: windows {
+        if win && win.window == xid return win;
+    }
+    return null;
+}
+
+mark_all_stacking_dirty :: (windows: [] *CWindow) {
+    for win: windows {
+        if win win.stacking_dirty = true;
+    }
+}
+
+poll_events :: (windows: [] *CWindow) {
+    if windows.count == 0 || !x_global_display return;
+    display := x_global_display;
+
+    for win: windows {
+        if !win continue;
+        win.mouse_pressed  = .[false, false, false];
+        win.mouse_released = .[false, false, false];
+        win.wheel_delta    = 0;
+        array_reset_keeping_memory(*win.keys_pressed);
+        array_reset_keeping_memory(*win.keys_released);
+        array_reset_keeping_memory(*win.text_input);
+    }
 
     event: XEvent;
-    while XPending(win.display) > 0 {
-        XNextEvent(win.display, *event);
+    while XPending(display) > 0 {
+        XNextEvent(display, *event);
 
         // Let the input method eat events it handles itself (dead keys, compose, IME)
         if XFilterEvent(*event, None) != 0 continue;
 
         if event.type == {
-            case FocusIn;
-            if win.xic XSetICFocus(win.xic);
-
-            case FocusOut;
-            if win.xic XUnsetICFocus(win.xic);
-
-            case ClientMessage;
-            if cast(Atom) event.xclient.data.l[0] == win.close_atom {
-                win.quit = true;
-            }
-
             case ConfigureNotify;
-            if event.xconfigure.window == win.window {
+            win := find_window_by_xid(windows, event.xconfigure.window);
+            if win {
                 if event.xconfigure.width != win.width || event.xconfigure.height != win.height {
                     win.width  = event.xconfigure.width;
                     win.height = event.xconfigure.height;
                     Simp.update_window(win.window);
                 }
+                // The window manager may have moved us (snapping, reparenting, etc.).
+                // xconfigure.x/y are relative to the frame, so translate to root coords.
+                px, py := get_window_pos(win);
+                win.x = px;
+                win.y = py;
             }
-            win.stacking_dirty = true;
+            mark_all_stacking_dirty(windows);
 
             case MapNotify; #through;
             case UnmapNotify; #through;
             case CirculateNotify; #through;
             case CreateNotify; #through;
             case DestroyNotify;
-            win.stacking_dirty = true;
+            mark_all_stacking_dirty(windows);
+
+            case FocusIn;
+            win := find_window_by_xid(windows, event.xany.window);
+            if win {
+                win.focused = true;
+                if win.xic XSetICFocus(win.xic);
+            }
+
+            case FocusOut;
+            win := find_window_by_xid(windows, event.xany.window);
+            if win {
+                win.focused = false;
+                array_reset_keeping_memory(*win.keys_down);
+                if win.xic XUnsetICFocus(win.xic);
+            }
+
+            case ClientMessage;
+            win := find_window_by_xid(windows, event.xany.window);
+            if win && cast(Atom) event.xclient.data.l[0] == win.close_atom {
+                win.quit = true;
+                hide_window(win);
+            }
 
             case KeyPress;
+            win := find_window_by_xid(windows, event.xany.window);
+            if !win continue;
+
             sym := XLookupKeysym(*event.xkey, 0);
             if sym != NoSymbol {
                 if !array_find(win.keys_down, sym) {
@@ -380,20 +582,25 @@ update :: (win: *CWindow) {
                 }
 
                 // Control keys (Return, Tab, Backspace, Delete, Escape...) are not text.
-                // Everything else, including multi-byte UTF-8 sequences, is appended as-is.
                 if len > 0 && buf[0] >= 0x20 && buf[0] != 0x7f {
                     for i: 0..len - 1 array_add(*win.text_input, buf[i]);
                 }
             }
 
             case KeyRelease;
+            win := find_window_by_xid(windows, event.xany.window);
+            if !win continue;
+
             sym := XLookupKeysym(*event.xkey, 0);
             if sym != NoSymbol {
-                // Skip X11 auto-repeat fake KeyRelease/KeyPress pairs
-                if XPending(win.display) > 0 {
+                // Skip X11 auto-repeat fake KeyRelease/KeyPress pairs for the same window
+                if XPending(display) > 0 {
                     next: XEvent;
-                    XPeekEvent(win.display, *next);
-                    if next.type == KeyPress && next.xkey.time == event.xkey.time && next.xkey.keycode == event.xkey.keycode {
+                    XPeekEvent(display, *next);
+                    if next.type == KeyPress &&
+                       next.xkey.window == event.xkey.window &&
+                       next.xkey.time == event.xkey.time &&
+                       next.xkey.keycode == event.xkey.keycode {
                         continue;
                     }
                 }
@@ -402,10 +609,15 @@ update :: (win: *CWindow) {
             }
 
             case MotionNotify;
-            win.mouse_x = event.xmotion.x;
-            win.mouse_y = event.xmotion.y;
+            win := find_window_by_xid(windows, event.xany.window);
+            if win {
+                win.mouse_x = event.xmotion.x;
+                win.mouse_y = event.xmotion.y;
+            }
 
             case ButtonPress;
+            win := find_window_by_xid(windows, event.xany.window);
+            if !win continue;
             if event.xbutton.button == {
                 case 1;
                 win.mouse_down[Mouse_Button.LEFT]    = true;
@@ -423,6 +635,8 @@ update :: (win: *CWindow) {
             }
 
             case ButtonRelease;
+            win := find_window_by_xid(windows, event.xany.window);
+            if !win continue;
             if event.xbutton.button == {
                 case 1;
                 win.mouse_down[Mouse_Button.LEFT]     = false;
@@ -438,24 +652,22 @@ update :: (win: *CWindow) {
     }
 }
 
-begin_drawing :: (win: *CWindow, r: float = 0.0, g: float = 0.0, b: float = 0.0, a: float = 0.0) {
+// ============================================================
+// Rendering helpers (frame sleeping lives once in main.jai)
+// ============================================================
+
+begin_drawing :: (win: *CWindow) {
     Simp.set_render_target(win.window, .LEFT_HANDED);
-    Simp.clear_render_target(r, g, b, a);
 }
 
 end_drawing :: (win: *CWindow) {
     Simp.immediate_flush();
     Simp.swap_buffers(win.window);
-
-    if win.fps > 0 {
-        frame_time := seconds_since_init() - win.start_time;
-        remaining  := (1.0 / win.fps) - frame_time;
-        if remaining > 0 {
-            sleep_milliseconds(cast(s32) (remaining * 1000.0));
-        }
-    }
-    win.start_time = seconds_since_init();
 }
+
+// ============================================================
+// Geometry / EWMH struts / stacking occlusion
+// ============================================================
 
 set_strut :: (win: *CWindow, edge: Strut_Edge, thickness: s64, start: s64 = 0, end: s64 = -1) {
     if !win.display || !win.window return;
@@ -518,6 +730,23 @@ clear_strut :: (win: *CWindow) {
     XDeleteProperty(win.display, win.window, XInternAtom(win.display, "_NET_WM_STRUT_PARTIAL", False));
     XDeleteProperty(win.display, win.window, XInternAtom(win.display, "_NET_WM_STRUT", False));
     XFlush(win.display);
+}
+
+set_window_pos :: (win: *CWindow, x: s64, y: s64) {
+    if !win.display || !win.window return;
+    win.x = x;
+    win.y = y;
+    XMoveWindow(win.display, win.window, cast(s32) x, cast(s32) y);
+    XFlush(win.display);
+}
+
+get_window_pos :: (win: *CWindow) -> s32, s32 {
+    if !win.display || !win.window return 0, 0;
+    rx, ry: s32;
+    dummy: Window;
+    root := ifx win.root != 0 then win.root else XRootWindow(win.display, XDefaultScreen(win.display));
+    XTranslateCoordinates(win.display, win.window, root, 0, 0, *rx, *ry, *dummy);
+    return rx, ry;
 }
 
 set_window_size :: (win: *CWindow, width: s64, height: s64) {

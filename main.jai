@@ -1,25 +1,10 @@
-// Jai owns the window and the main loop. The Lua script only provides callbacks:
-//
-//   init()       once, after the first successful load
-//   on_reload()  after every successful hot reload (optional)
-//   update(dt)   every frame, dt in seconds
-//   draw()       every frame, between begin_drawing/end_drawing (use window.clear(r,g,b,a))
-//   shutdown()   once, when the window closes (optional)
-//
-// The script file is polled for changes. On change it is re-run in the same Lua state, so keep
-// persistent data in globals guarded with `state = state or {}`. A script that fails to compile or
-// run is reported once and the previous callbacks keep running until the next save.
-
-WINDOW_WIDTH  :: 800;
-WINDOW_HEIGHT :: 600;
-WINDOW_TITLE  :: "animation-engine";
 RELOAD_POLL_SECONDS :: 0.1;
 
 Script :: struct {
     path:        string;
     modtime:     Apollo_Time;
     initialized: bool;
-    error_shown: bool; // avoid spamming the same callback error every frame
+    error_shown: bool;
 }
 
 script_report_error :: (script: *Script, where: string, err: string) {
@@ -28,7 +13,6 @@ script_report_error :: (script: *Script, where: string, err: string) {
     log_error("Lua error in %: %\n", where, err);
 }
 
-// (Re)runs the script file. Returns false and leaves the old callbacks untouched if it does not compile.
 script_load :: (L: *Lua.lua_State, script: *Script) -> bool {
     ok, err := Lua.do_file(L, script.path);
     Lua.lua_settop(L, 0);
@@ -41,12 +25,11 @@ script_load :: (L: *Lua.lua_State, script: *Script) -> bool {
     return true;
 }
 
-// Calls a global Lua function with an optional number argument. A missing function is not an error.
-script_call :: (L: *Lua.lua_State, script: *Script, name: string, dt: float64 = -1.0) {
+script_call :: (L: *Lua.lua_State, script: *Script, name: string, dt: float64 = -1.0) -> bool {
     Lua.lua_getglobal(L, name);
     if !Lua.lua_isfunction(L, -1) {
         Lua.lua_pop(L, 1);
-        return;
+        return false;
     }
 
     nargs: s32 = 0;
@@ -60,12 +43,13 @@ script_call :: (L: *Lua.lua_State, script: *Script, name: string, dt: float64 = 
         Lua.lua_pop(L, 1);
         script_report_error(script, name, err);
     }
+    return true;
 }
 
-// True once per modification of the script file.
 script_changed :: (script: *Script) -> bool {
-    modtime, exists := file_modtime(script.path);
-    if !exists return false;
+    modtime, size, exists := file_modtime_and_size(script.path);
+    // Ignore the brief empty/truncated state some editors produce while saving.
+    if !exists || size == 0 return false;
     if compare_apollo_times(modtime, script.modtime) == 0 return false;
     script.modtime = modtime;
     return true;
@@ -91,39 +75,35 @@ main :: () {
 
     Lua.luaL_openlibs(L);
     window_bindings_register(L);
+    graphics_bindings_register(L);
 
-    win, ok := create_cwindow(WINDOW_WIDTH, WINDOW_HEIGHT, WINDOW_TITLE);
-    if !ok {
-        log_error("Failed to create window.\n");
-        return;
-    }
-    g_win      = win;
-    g_win_open = true;
-    defer {
-        g_win_open = false;
-        destroy_cwindow(*g_win);
-    }
-    Simp.set_render_target(g_win.window, .LEFT_HANDED);
-
-    // First load. If it fails we keep the window open and wait for the script to be fixed.
+    // First load. If it fails we stay alive polling for fixes.
     if script_load(L, *script) {
         script_call(L, *script, "init");
         script.initialized = true;
     }
 
+    live_windows: [..] *CWindow;
+    defer array_reset(*live_windows);
+
     last_frame := seconds_since_init();
     last_poll  := last_frame;
 
-    while !g_win.quit {
-        update(*g_win);
+    while !g_app_quit {
+        frame_start := seconds_since_init();
+        dt := frame_start - last_frame;
+        last_frame = frame_start;
+
+        array_reset_keeping_memory(*live_windows);
+        window_collect_live(*live_windows);
+        if live_windows.count > 0 {
+            poll_events(live_windows);
+        }
         reset_temporary_storage();
 
-        now := seconds_since_init();
-        dt  := now - last_frame;
-        last_frame = now;
-
-        if now - last_poll >= RELOAD_POLL_SECONDS {
-            last_poll = now;
+        if frame_start - last_poll >= RELOAD_POLL_SECONDS {
+            last_poll = frame_start;
+            if window_has_active() shaders_poll_reload();
             if script_changed(*script) {
                 if script_load(L, *script) {
                     if !script.initialized {
@@ -139,16 +119,35 @@ main :: () {
 
         script_call(L, *script, "update", dt);
 
-        begin_drawing(*g_win);
-        script_call(L, *script, "draw");
-        end_drawing(*g_win); // swaps buffers and sleeps to hit the target fps
+        // Exit once the script has opened at least one window and all of them have closed.
+        if g_ever_had_window && !window_any_open() break;
+
+        if window_any_open() {
+            if !script_call(L, *script, "render") script_call(L, *script, "draw");
+            graphics_end_frame();
+        }
+
+        // Sleep once per frame for all windows combined.
+        if g_target_fps > 0 {
+            frame_time := seconds_since_init() - frame_start;
+            remaining  := (1.0 / cast(float64) g_target_fps) - frame_time;
+            if remaining > 0 {
+                sleep_milliseconds(cast(s32) (remaining * 1000.0));
+            }
+        } else if !window_any_open() {
+            sleep_milliseconds(16);
+        }
     }
 
     script_call(L, *script, "shutdown");
+    graphics_shutdown();
+    windows_destroy_all();
 }
 
 #import "Basic";
 #import "File_Utilities";
 Lua :: #import "luajit";
 #load "window.jai";
-#load "lua_bindings.jai";
+#load "window_bindings.jai";
+#load "graphics_bindings.jai";
+
