@@ -1,4 +1,26 @@
 main :: () {
+    args := get_command_line_arguments();
+    if args.count < 2 {
+        print("Usage: % <script.lua>\n", args[0]);
+        return;
+    }
+    script_path := args[1];
+
+    L := Lua.luaL_newstate();
+    if !L {
+        log_error("Failed to create Lua state.\n");
+        return;
+    }
+    defer Lua.lua_close(L);
+
+    Lua.luaL_openlibs(L);
+
+    ok, err := Lua.do_file(L, script_path);
+    if !ok {
+        log_error("Lua error: %\n", err);
+    }
+
+    /*
     win, ok := create_cwindow(800, 600, "simp");
     if !ok {
         log_error("Failed to create window.\n");
@@ -16,7 +38,9 @@ main :: () {
         draw(*win);
         reset_temporary_storage();
     }
+    */
 }
 
 #import "Basic";
+Lua :: #import "luajit";
 #load "window.jai";
