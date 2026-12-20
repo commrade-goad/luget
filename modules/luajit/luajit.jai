@@ -109,7 +109,7 @@ lua_Alloc :: #type (ud: *void, ptr: *void, osize: u64, nsize: u64) -> *void #c_c
 // type of numbers in Lua
 lua_Number :: float64;
 // type for integer functions
-lua_Integer :: ptrdiff_t;
+lua_Integer :: s64;
 // - state manipulation
 lua_newstate :: (f: lua_Alloc, ud: *void) -> *lua_State #c_call #foreign libluajit;
 lua_close :: (L: *lua_State) -> void #c_call #foreign libluajit;

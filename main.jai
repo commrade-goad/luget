@@ -14,6 +14,7 @@ main :: () {
     defer Lua.lua_close(L);
 
     Lua.luaL_openlibs(L);
+    window_bindings_register(L);
 
     ok, err := Lua.do_file(L, script_path);
     if !ok {
@@ -44,3 +45,4 @@ main :: () {
 #import "Basic";
 Lua :: #import "luajit";
 #load "window.jai";
+#load "window_bindings.jai";

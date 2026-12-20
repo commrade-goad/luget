@@ -15,8 +15,8 @@ CWindow :: struct {
     // Input state (ready for immediate-mode widgets)
     mouse_x:       s32;
     mouse_y:       s32;
-    mouse_down:    bool;
-    mouse_pressed: bool;
+    mouse_down:    [3] bool;
+    mouse_pressed: [3] bool;
     wheel_delta:   s32;
 };
 
@@ -42,6 +42,12 @@ Strut_Edge :: enum {
     RIGHT;
     TOP;
     BOTTOM;
+}
+
+Mouse_Button :: enum {
+    LEFT   :: 0;
+    MIDDLE :: 1;
+    RIGHT  :: 2;
 }
 
 create_cwindow :: (
@@ -237,7 +243,7 @@ set_ewmh_window_type :: (win: *CWindow, types: EWMH_Window_Type) {
 }
 
 update :: (win: *CWindow) {
-    win.mouse_pressed = false;
+    win.mouse_pressed = .[false, false, false];
     win.wheel_delta   = 0;
 
     event: XEvent;
@@ -246,55 +252,60 @@ update :: (win: *CWindow) {
 
         if event.type == {
             case ClientMessage;
-                if cast(Atom) event.xclient.data.l[0] == win.close_atom {
-                    win.quit = true;
-                }
+            if cast(Atom) event.xclient.data.l[0] == win.close_atom {
+                win.quit = true;
+            }
 
             case ConfigureNotify;
-                if event.xconfigure.width != win.width || event.xconfigure.height != win.height {
-                    win.width  = event.xconfigure.width;
-                    win.height = event.xconfigure.height;
-                    Simp.update_window(win.window);
-                }
+            if event.xconfigure.width != win.width || event.xconfigure.height != win.height {
+                win.width  = event.xconfigure.width;
+                win.height = event.xconfigure.height;
+                Simp.update_window(win.window);
+            }
 
             case KeyPress;
-                sym := XLookupKeysym(*event.xkey, 0);
-                if sym == XK_Escape {
-                    win.quit = true;
-                }
+            sym := XLookupKeysym(*event.xkey, 0);
+            if sym == XK_Escape {
+                win.quit = true;
+            }
 
             case MotionNotify;
-                win.mouse_x = event.xmotion.x;
-                win.mouse_y = event.xmotion.y;
+            win.mouse_x = event.xmotion.x;
+            win.mouse_y = event.xmotion.y;
 
             case ButtonPress;
-                if event.xbutton.button == {
-                    case 1;
-                        win.mouse_down    = true;
-                        win.mouse_pressed = true;
-                    case 4;
-                        win.wheel_delta += 1;
-                    case 5;
-                        win.wheel_delta -= 1;
-                }
+            if event.xbutton.button == {
+                case 1;
+                win.mouse_down[Mouse_Button.LEFT]    = true;
+                win.mouse_pressed[Mouse_Button.LEFT] = true;
+                case 2;
+                win.mouse_down[Mouse_Button.MIDDLE]    = true;
+                win.mouse_pressed[Mouse_Button.MIDDLE] = true;
+                case 3;
+                win.mouse_down[Mouse_Button.RIGHT]    = true;
+                win.mouse_pressed[Mouse_Button.RIGHT] = true;
+                case 4;
+                win.wheel_delta += 1;
+                case 5;
+                win.wheel_delta -= 1;
+            }
 
             case ButtonRelease;
-                if event.xbutton.button == 1 {
-                    win.mouse_down = false;
-                }
+            if event.xbutton.button == {
+                case 1; win.mouse_down[Mouse_Button.LEFT]   = false;
+                case 2; win.mouse_down[Mouse_Button.MIDDLE] = false;
+                case 3; win.mouse_down[Mouse_Button.RIGHT]  = false;
+            }
         }
     }
 }
 
-draw :: (win: *CWindow) {
-    // Use alpha = 0.0 for compositor transparency
-    Simp.clear_render_target(0.11, 0.11, 0.10, 1.0);
+begin_drawing :: (win: *CWindow, r: float = 0.0, g: float = 0.0, b: float = 0.0, a: float = 0.0) {
+    Simp.set_render_target(win.window, .LEFT_HANDED);
+    Simp.clear_render_target(r, g, b, a);
+}
 
-    Simp.set_shader_for_color();
-    x := cast(float) (win.width - 50) / 2.0;
-    y := cast(float) (win.height - 50) / 2.0;
-    Simp.immediate_quad(x, y, x + 50, y + 50, .{ 1, 1, 1, 1 });
-
+end_drawing :: (win: *CWindow) {
     Simp.immediate_flush();
     Simp.swap_buffers(win.window);
 
@@ -369,6 +380,18 @@ clear_strut :: (win: *CWindow) {
     XDeleteProperty(win.display, win.window, XInternAtom(win.display, "_NET_WM_STRUT_PARTIAL", False));
     XDeleteProperty(win.display, win.window, XInternAtom(win.display, "_NET_WM_STRUT", False));
     XFlush(win.display);
+}
+
+set_window_size :: (win: *CWindow, width: s64, height: s64) {
+    if !win.display || !win.window return;
+    if width <= 0 || height <= 0 return;
+
+    win.width  = width;
+    win.height = height;
+
+    XResizeWindow(win.display, win.window, cast(u32) width, cast(u32) height);
+    XFlush(win.display);
+    Simp.update_window(win.window);
 }
 
 #import "Basic";
