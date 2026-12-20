@@ -45,4 +45,4 @@ main :: () {
 #import "Basic";
 Lua :: #import "luajit";
 #load "window.jai";
-#load "window_bindings.jai";
+#load "lua_bindings.jai";

@@ -6,18 +6,30 @@ CWindow :: struct {
     colormap:   Colormap;
     close_atom: Atom;
 
+    xim:        XIM;   // input method, null when the machine has none
+    xic:        XIC;   // input context, needed for Xutf8LookupString
+
     width:      s64;
     height:     s64;
     fps:        s64;
     start_time: float64;
     quit:       bool;
 
-    // Input state (ready for immediate-mode widgets)
-    mouse_x:       s32;
-    mouse_y:       s32;
-    mouse_down:    [3] bool;
-    mouse_pressed: [3] bool;
-    wheel_delta:   s32;
+    mouse_x:        s32;
+    mouse_y:        s32;
+    mouse_down:     [3] bool;
+    mouse_pressed:  [3] bool;
+    mouse_released: [3] bool;
+    wheel_delta:    s32;
+
+    keys_down:     [..] KeySym;
+    keys_pressed:  [..] KeySym;
+    keys_released: [..] KeySym;
+    text_input:    [..] u8;
+
+    root:            Window;
+    occluding_rects: [..] Rect;
+    stacking_dirty:  bool;
 };
 
 EWMH_Window_Type :: enum_flags {
@@ -48,6 +60,10 @@ Mouse_Button :: enum {
     LEFT   :: 0;
     MIDDLE :: 1;
     RIGHT  :: 2;
+}
+
+Rect :: struct {
+    x, y, w, h: s32;
 }
 
 create_cwindow :: (
@@ -169,11 +185,64 @@ create_cwindow :: (
     win.fps        = fps;
     win.start_time = seconds_since_init();
 
+    // subscribe to some x11 event so we get the stacking clients info
+    root_attr: XWindowAttributes;
+    if XGetWindowAttributes(display, root, *root_attr) != 0 {
+        XSelectInput(display, root, root_attr.your_event_mask | SubstructureNotifyMask);
+    } else {
+        XSelectInput(display, root, SubstructureNotifyMask);
+    }
+    win.root           = root;
+    win.stacking_dirty = true;
+
+    init_text_input(*win);
+
     return win, true;
+}
+
+libc :: #system_library "libc";
+setlocale :: (category: s32, locale: *u8) -> *u8 #foreign libc;
+LC_CTYPE :: 0; // glibc value
+
+// Opens an X input method + context so key presses can be turned into UTF-8 text.
+// If anything fails, xim/xic stay null and update() falls back to Latin-1 XLookupString.
+init_text_input :: (win: *CWindow) {
+    setlocale(LC_CTYPE, "");  // XIM needs the C locale to follow LANG/LC_*; harmless if already set
+    if XSupportsLocale() == 0 return;
+    XSetLocaleModifiers("");
+
+    xim := XOpenIM(win.display, null, null, null);
+    if !xim return;
+
+    xic := XCreateIC(xim,
+        XNInputStyle,   cast(u64) (XIMPreeditNothing | XIMStatusNothing),
+        XNClientWindow, win.window,
+        XNFocusWindow,  win.window,
+        cast(*void) null);
+    if !xic {
+        XCloseIM(xim);
+        return;
+    }
+
+    // Let the input method ask for the extra events it needs
+    im_events: u64;
+    if XGetICValues(xic, XNFilterEvents, *im_events, cast(*void) null) == null && im_events != 0 {
+        attr: XWindowAttributes;
+        if XGetWindowAttributes(win.display, win.window, *attr) != 0 {
+            XSelectInput(win.display, win.window, attr.your_event_mask | cast(s64) im_events);
+        }
+    }
+
+    XSetICFocus(xic);
+    win.xim = xim;
+    win.xic = xic;
 }
 
 destroy_cwindow :: (win: *CWindow) {
     if !win.display return;
+
+    if win.xic { XDestroyIC(win.xic); win.xic = null; }
+    if win.xim { XCloseIM(win.xim);   win.xim = null; }
 
     if win.window {
         XDestroyWindow(win.display, win.window);
@@ -183,6 +252,11 @@ destroy_cwindow :: (win: *CWindow) {
         XFreeColormap(win.display, win.colormap);
         win.colormap = 0;
     }
+    array_free(win.occluding_rects);
+    array_free(win.keys_down);
+    array_free(win.keys_pressed);
+    array_free(win.keys_released);
+    array_free(win.text_input);
     XFlush(win.display);
 }
 
@@ -245,28 +319,86 @@ set_ewmh_window_type :: (win: *CWindow, types: EWMH_Window_Type) {
 update :: (win: *CWindow) {
     win.mouse_pressed = .[false, false, false];
     win.wheel_delta   = 0;
+    array_reset_keeping_memory(*win.keys_pressed);
+    array_reset_keeping_memory(*win.keys_released);
+    array_reset_keeping_memory(*win.text_input);
 
     event: XEvent;
     while XPending(win.display) > 0 {
         XNextEvent(win.display, *event);
 
+        // Let the input method eat events it handles itself (dead keys, compose, IME)
+        if XFilterEvent(*event, None) != 0 continue;
+
         if event.type == {
+            case FocusIn;
+            if win.xic XSetICFocus(win.xic);
+
+            case FocusOut;
+            if win.xic XUnsetICFocus(win.xic);
+
             case ClientMessage;
             if cast(Atom) event.xclient.data.l[0] == win.close_atom {
                 win.quit = true;
             }
 
             case ConfigureNotify;
-            if event.xconfigure.width != win.width || event.xconfigure.height != win.height {
-                win.width  = event.xconfigure.width;
-                win.height = event.xconfigure.height;
-                Simp.update_window(win.window);
+            if event.xconfigure.window == win.window {
+                if event.xconfigure.width != win.width || event.xconfigure.height != win.height {
+                    win.width  = event.xconfigure.width;
+                    win.height = event.xconfigure.height;
+                    Simp.update_window(win.window);
+                }
             }
+            win.stacking_dirty = true;
+
+            case MapNotify; #through;
+            case UnmapNotify; #through;
+            case CirculateNotify; #through;
+            case CreateNotify; #through;
+            case DestroyNotify;
+            win.stacking_dirty = true;
 
             case KeyPress;
             sym := XLookupKeysym(*event.xkey, 0);
-            if sym == XK_Escape {
-                win.quit = true;
+            if sym != NoSymbol {
+                if !array_find(win.keys_down, sym) {
+                    array_add(*win.keys_down, sym);
+                    array_add(*win.keys_pressed, sym);
+                }
+            }
+
+            if !(event.xkey.state & (ControlMask | Mod1Mask)) {
+                buf: [64] u8;
+                len: s32;
+                if win.xic {
+                    status: s32;
+                    len = Xutf8LookupString(win.xic, *event.xkey, buf.data, buf.count, null, *status);
+                    if status != XLookupChars && status != XLookupBoth len = 0;
+                } else {
+                    len = XLookupString(*event.xkey, buf.data, buf.count, null, null);
+                }
+
+                // Control keys (Return, Tab, Backspace, Delete, Escape...) are not text.
+                // Everything else, including multi-byte UTF-8 sequences, is appended as-is.
+                if len > 0 && buf[0] >= 0x20 && buf[0] != 0x7f {
+                    for i: 0..len - 1 array_add(*win.text_input, buf[i]);
+                }
+            }
+
+            case KeyRelease;
+            sym := XLookupKeysym(*event.xkey, 0);
+            if sym != NoSymbol {
+                // Skip X11 auto-repeat fake KeyRelease/KeyPress pairs
+                if XPending(win.display) > 0 {
+                    next: XEvent;
+                    XPeekEvent(win.display, *next);
+                    if next.type == KeyPress && next.xkey.time == event.xkey.time && next.xkey.keycode == event.xkey.keycode {
+                        continue;
+                    }
+                }
+                array_unordered_remove_by_value(*win.keys_down, sym);
+                array_add(*win.keys_released, sym);
             }
 
             case MotionNotify;
@@ -292,9 +424,15 @@ update :: (win: *CWindow) {
 
             case ButtonRelease;
             if event.xbutton.button == {
-                case 1; win.mouse_down[Mouse_Button.LEFT]   = false;
-                case 2; win.mouse_down[Mouse_Button.MIDDLE] = false;
-                case 3; win.mouse_down[Mouse_Button.RIGHT]  = false;
+                case 1;
+                win.mouse_down[Mouse_Button.LEFT]     = false;
+                win.mouse_released[Mouse_Button.LEFT] = true;
+                case 2;
+                win.mouse_down[Mouse_Button.MIDDLE]     = false;
+                win.mouse_released[Mouse_Button.MIDDLE] = true;
+                case 3;
+                win.mouse_down[Mouse_Button.RIGHT]     = false;
+                win.mouse_released[Mouse_Button.RIGHT] = true;
             }
         }
     }
@@ -392,6 +530,81 @@ set_window_size :: (win: *CWindow, width: s64, height: s64) {
     XResizeWindow(win.display, win.window, cast(u32) width, cast(u32) height);
     XFlush(win.display);
     Simp.update_window(win.window);
+}
+
+get_toplevel_window :: (display: *Display, win: Window) -> Window {
+    root, parent: Window;
+    children: *Window;
+    nchildren: u32;
+    curr := win;
+
+    while true {
+        if XQueryTree(display, curr, *root, *parent, *children, *nchildren) == 0 break;
+        if children XFree(children);
+        if parent == root || parent == 0 return curr;
+        curr = parent;
+    }
+    return win;
+}
+
+refresh_occluding_rects :: (win: *CWindow) {
+    if !win.display || !win.window || !win.root return;
+
+    array_reset_keeping_memory(*win.occluding_rects);
+    win.stacking_dirty = false;
+
+    our_x, our_y: s32;
+    dummy: Window;
+    XTranslateCoordinates(win.display, win.window, win.root, 0, 0, *our_x, *our_y, *dummy);
+    our_x2 := our_x + cast(s32) win.width;
+    our_y2 := our_y + cast(s32) win.height;
+
+    top_self := get_toplevel_window(win.display, win.window);
+
+    r, p: Window;
+    children: *Window;
+    count: u32;
+    if XQueryTree(win.display, win.root, *r, *p, *children, *count) == 0 return;
+    defer if children XFree(children);
+
+    found_self := false;
+    for i: 0..cast(s64) count - 1 {
+        child := children[i];
+        if !found_self {
+            if child == top_self found_self = true;
+            continue;
+        }
+
+        attr: XWindowAttributes;
+        if XGetWindowAttributes(win.display, child, *attr) == 0 continue;
+        if attr.map_state != IsViewable continue;
+        if attr.class == InputOnly continue;
+
+        ix1 := max(our_x, attr.x);
+        iy1 := max(our_y, attr.y);
+        ix2 := min(our_x2, attr.x + attr.width);
+        iy2 := min(our_y2, attr.y + attr.height);
+
+        if ix2 > ix1 && iy2 > iy1 {
+            array_add(*win.occluding_rects, Rect.{
+                x = ix1 - our_x,
+                y = iy1 - our_y,
+                w = ix2 - ix1,
+                h = iy2 - iy1,
+            });
+        }
+    }
+}
+
+get_occluding_rects :: (win: *CWindow) -> [] Rect {
+    if win.stacking_dirty {
+        refresh_occluding_rects(win);
+    }
+    return win.occluding_rects;
+}
+
+is_window_covered :: (win: *CWindow) -> bool {
+    return get_occluding_rects(win).count > 0;
 }
 
 #import "Basic";
