@@ -7,6 +7,85 @@ Script :: struct {
     error_shown: bool;
 }
 
+Required_File :: struct {
+    name:    string;
+    path:    string;
+    modtime: Apollo_Time;
+    seen:    bool;
+}
+
+g_required_files: [..] Required_File;
+
+REQUIRE_WRAPPER_LUA :: #string LUA
+local __orig_require = require
+function require(name)
+    local path = nil
+    if type(name) == "string" and package.preload[name] == nil and package.searchpath then
+        path = package.searchpath(name, package.path)
+    end
+    local loaded_before = package.loaded[name] ~= nil
+    local result = __orig_require(name)
+    if path ~= nil then
+        __require_loaded(name, path, loaded_before)
+    end
+    return result
+end
+LUA;
+
+// Called by the Lua require wrapper after a module loads. Tracks the backing file
+// so edits to required files can trigger a hot reload too.
+lua_require_loaded :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        name := Lua.check_string(L, 1);
+        path := Lua.check_string(L, 2);
+        loaded_before := Lua.to_bool(L, 3);
+
+        for *r: g_required_files {
+            if r.name == name {
+                r.seen = true;
+                if r.path != path {
+                    free(r.path);
+                    r.path = copy_string(path);
+                }
+                if !loaded_before {
+                    modtime, size, exists := file_modtime_and_size(r.path);
+                    if exists && size > 0 r.modtime = modtime;
+                }
+                return 0;
+            }
+        }
+
+        r: Required_File;
+        r.name = copy_string(name);
+        r.path = copy_string(path);
+        r.seen = true;
+        modtime, size, exists := file_modtime_and_size(r.path);
+        if exists && size > 0 r.modtime = modtime;
+        array_add(*g_required_files, r);
+    }
+    return 0;
+}
+
+install_require_wrapper :: (L: *Lua.lua_State) {
+    Lua.lua_pushcclosure(L, lua_require_loaded, 0);
+    Lua.lua_setglobal(L, "__require_loaded");
+    ok, err := Lua.do_string(L, REQUIRE_WRAPPER_LUA, "@require_wrapper.lua");
+    if !ok log_error("Failed to install require wrapper: %\n", err);
+}
+
+clear_lua_package_loaded :: (L: *Lua.lua_State, name: string) {
+    Lua.lua_getglobal(L, "package");
+    if Lua.lua_type(L, -1) == LUA_T_TABLE {
+        push_table_field(L, -1, "loaded");
+        if Lua.lua_type(L, -1) == LUA_T_TABLE {
+            Lua.lua_pushnil(L);
+            Lua.set_field(L, -2, name);
+        }
+        Lua.lua_pop(L, 1);
+    }
+    Lua.lua_pop(L, 1);
+}
+
 script_report_error :: (script: *Script, where: string, err: string) {
     if script.error_shown return;
     script.error_shown = true;
@@ -14,6 +93,8 @@ script_report_error :: (script: *Script, where: string, err: string) {
 }
 
 script_load :: (L: *Lua.lua_State, script: *Script) -> bool {
+    for *r: g_required_files r.seen = false;
+
     ok, err := Lua.do_file(L, script.path);
     Lua.lua_settop(L, 0);
     if !ok {
@@ -21,6 +102,21 @@ script_load :: (L: *Lua.lua_State, script: *Script) -> bool {
         script_report_error(script, script.path, err);
         return false;
     }
+
+    // Forget modules the reloaded script no longer requires.
+    i := 0;
+    while i < g_required_files.count {
+        r := g_required_files[i];
+        if !r.seen {
+            free(r.name);
+            free(r.path);
+            g_required_files[i] = g_required_files[g_required_files.count - 1];
+            g_required_files.count -= 1;
+        } else {
+            i += 1;
+        }
+    }
+
     script.error_shown = false;
     return true;
 }
@@ -46,13 +142,35 @@ script_call :: (L: *Lua.lua_State, script: *Script, name: string, dt: float64 = 
     return true;
 }
 
-script_changed :: (script: *Script) -> bool {
+// Puts the script and the files it requires under inotify.
+watch_script :: (script: *Script) {
+    watch_path(script.path);
+    for g_required_files watch_path(it.path);
+}
+
+script_changed :: (L: *Lua.lua_State, script: *Script) -> bool {
+    changed := false;
+
     modtime, size, exists := file_modtime_and_size(script.path);
     // Ignore the brief empty/truncated state some editors produce while saving.
-    if !exists || size == 0 return false;
-    if compare_apollo_times(modtime, script.modtime) == 0 return false;
-    script.modtime = modtime;
-    return true;
+    if exists && size > 0 && compare_apollo_times(modtime, script.modtime) != 0 {
+        script.modtime = modtime;
+        changed = true;
+    }
+
+    for *r: g_required_files {
+        m, sz, ex := file_modtime_and_size(r.path);
+        if !ex || sz == 0 continue;
+        if compare_apollo_times(m, r.modtime) == 0 continue;
+        r.modtime = m;
+        changed = true;
+    }
+
+    if changed {
+        // Reload every required module so edits propagate through nested requires too.
+        for r: g_required_files clear_lua_package_loaded(L, r.name);
+    }
+    return changed;
 }
 
 main :: () {
@@ -76,35 +194,51 @@ main :: () {
     Lua.luaL_openlibs(L);
     window_bindings_register(L);
     graphics_bindings_register(L);
+    loop_bindings_register(L);
+    jobs_bindings_register(L);
+    text_edit_register(L);
+    install_require_wrapper(L);
+    watch_init();
 
     // First load. If it fails we stay alive polling for fixes.
     if script_load(L, *script) {
         script_call(L, *script, "init");
         script.initialized = true;
     }
+    watch_script(*script);
 
     live_windows: [..] *CWindow;
     defer array_reset(*live_windows);
 
-    last_frame := seconds_since_init();
-    last_poll  := last_frame;
+    // Frames. `next_frame` is when the next one may be drawn: a frame period after the last one.
+    // Animating scripts draw at every such time; idle ones only when something asked for a frame.
+    last_update := seconds_since_init();
+    next_frame  := last_update;
+    last_poll   := last_update;
+    fallback_poll := !watch_available(); // no inotify: look at the files every so often
 
     while !g_app_quit {
-        frame_start := seconds_since_init();
-        dt := frame_start - last_frame;
-        last_frame = frame_start;
-
+        now := seconds_since_init();
         array_reset_keeping_memory(*live_windows);
         window_collect_live(*live_windows);
-        if live_windows.count > 0 {
-            poll_events(live_windows);
-        }
+
+        // Sleep until X, a file, a command or a timer has something for us.
+        loop_wait(loop_timeout(now, next_frame, fallback_poll), live_windows.count > 0);
+        now = seconds_since_init();
+
+        if live_windows.count > 0 poll_events(live_windows);
         reset_temporary_storage();
 
-        if frame_start - last_poll >= RELOAD_POLL_SECONDS {
-            last_poll = frame_start;
+        if fonts_poll() g_redraw = true;   // a fallback glyph arrived
+        if jobs_pump(now) g_redraw = true; // a command finished (and its callback ran)
+
+        // Files changed on disk: inotify says so; only then is the modification time looked at.
+        files_changed := watch_changed();
+        if !files_changed && fallback_poll && now - last_poll >= RELOAD_POLL_SECONDS files_changed = true;
+        if files_changed {
+            last_poll = now;
             if window_has_active() shaders_poll_reload();
-            if script_changed(*script) {
+            if script_changed(L, *script) {
                 if script_load(L, *script) {
                     if !script.initialized {
                         script_call(L, *script, "init");
@@ -114,40 +248,67 @@ main :: () {
                     }
                     log("Reloaded %\n", script.path);
                 }
+                watch_script(*script); // it may require other files now
             }
+            g_redraw = true;
         }
 
-        script_call(L, *script, "update", dt);
+        if g_monitors_changed {
+            g_monitors_changed = false;
+            // on_monitors_changed(monitors): the same list monitor.get_all() returns
+            ok, err := Lua.do_string(L, "if on_monitors_changed then on_monitors_changed(monitor.get_all()) end", "@monitors");
+            if !ok log_error("on_monitors_changed: %\n", err);
+            g_redraw = true;
+        }
+
+        for live_windows if it.dirty g_redraw = true;
+        if g_wake_at >= 0 && now >= g_wake_at { g_wake_at = -1; g_redraw = true; }
 
         // Exit once the script has opened at least one window and all of them have closed.
         if g_ever_had_window && !window_any_open() break;
 
-        if window_any_open() {
-            if !script_call(L, *script, "render") script_call(L, *script, "draw");
-            graphics_end_frame();
+        interval: float64 = ifx g_target_fps > 0 then 1.0 / cast(float64) g_target_fps else 0.0;
+        frame_due := now >= next_frame && (g_animating || g_redraw);
+
+        // update() runs once per frame when animating, and on every wake-up when idle.
+        if frame_due || !g_animating {
+            dt := now - last_update;
+            last_update = now;
+            script_call(L, *script, "update", dt);
         }
 
-        // Sleep once per frame for all windows combined.
-        if g_target_fps > 0 {
-            frame_time := seconds_since_init() - frame_start;
-            remaining  := (1.0 / cast(float64) g_target_fps) - frame_time;
-            if remaining > 0 {
-                sleep_milliseconds(cast(s32) (remaining * 1000.0));
-            }
-        } else if !window_any_open() {
-            sleep_milliseconds(16);
+        if frame_due && window_any_open() {
+            // A script that stops animating inside update() still gets this frame.
+            g_redraw = false;
+            for live_windows it.dirty = false;
+            if !script_call(L, *script, "render") script_call(L, *script, "draw");
+            graphics_end_frame();
+            next_frame = max(next_frame + interval, now); // steady rate, no catching up after a long frame
+            if next_frame > now + interval next_frame = now + interval;
         }
     }
 
     script_call(L, *script, "shutdown");
+    fonts_shutdown();
+    jobs_shutdown();
     graphics_shutdown();
     windows_destroy_all();
+    for r: g_required_files {
+        free(r.name);
+        free(r.path);
+    }
+    array_reset(*g_required_files);
 }
 
 #import "Basic";
 #import "File_Utilities";
+#import "POSIX";
 Lua :: #import "luajit";
 #load "window.jai";
 #load "window_bindings.jai";
 #load "graphics_bindings.jai";
+#load "font.jai";
+#load "loop.jai";
+#load "jobs.jai";
+#load "text_edit.jai";
 

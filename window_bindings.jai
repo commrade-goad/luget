@@ -223,8 +223,9 @@ parse_keysym :: (name: string) -> KeySym {
 // monitor.*
 // ============================================================
 
-push_monitor_table :: (L: *Lua.lua_State, m: Monitor) {
-    Lua.lua_createtable(L, 0, 8);
+push_monitor_table :: (L: *Lua.lua_State, m: Monitor, id: s64) {
+    Lua.lua_createtable(L, 0, 9);
+    Lua.lua_pushinteger(L, id);     Lua.set_field(L, -2, "id");
     Lua.lua_pushinteger(L, m.x);    Lua.set_field(L, -2, "x");
     Lua.lua_pushinteger(L, m.y);    Lua.set_field(L, -2, "y");
     Lua.lua_pushinteger(L, m.w);    Lua.set_field(L, -2, "w");
@@ -236,157 +237,418 @@ push_monitor_table :: (L: *Lua.lua_State, m: Monitor) {
     Lua.set_field(L, -2, "name");
 }
 
-// monitor.get_all() -> { { x, y, w, h, mm_w, mm_h, primary, name }, ... }
+// monitor.get_all() -> { { id, x, y, w, h, mm_w, mm_h, primary, name }, ... }
 lua_monitor_get_all :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         monitors := get_monitors(temp);
         Lua.lua_createtable(L, cast(s32) monitors.count, 0);
         for m, idx: monitors {
-            push_monitor_table(L, m);
+            push_monitor_table(L, m, idx + 1);
             Lua.lua_rawseti(L, -2, cast(s32) (idx + 1));
         }
     }
     return 1;
 }
 
-// monitor.get_primary() -> { x, y, w, h, mm_w, mm_h, primary, name } | nil
+// monitor.get_primary() -> { id, x, y, w, h, mm_w, mm_h, primary, name } | nil
 lua_monitor_get_primary :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
-        m, ok := get_primary_monitor(temp);
-        if !ok {
+        monitors := get_monitors(temp);
+        if monitors.count == 0 {
             Lua.lua_pushnil(L);
             return 1;
         }
-        push_monitor_table(L, m);
+
+        primary_idx := 0;
+        for m, idx: monitors {
+            if m.primary {
+                primary_idx = idx;
+                break;
+            }
+        }
+        push_monitor_table(L, monitors[primary_idx], primary_idx + 1);
     }
     return 1;
+}
+
+// ============================================================
+// Monitor resolution helpers
+// ============================================================
+
+Monitor_Rect :: struct {
+    x, y, w, h: s64;
+}
+
+Window_Rect :: struct {
+    x, y, w, h: s64;
+}
+
+monitors_bounds :: (monitors: [] Monitor) -> Monitor_Rect, bool {
+    if monitors.count == 0 return .{}, false;
+
+    first := monitors[0];
+    min_x := cast(s64) first.x;
+    min_y := cast(s64) first.y;
+    max_x := min_x + cast(s64) first.w;
+    max_y := min_y + cast(s64) first.h;
+
+    for m: monitors {
+        x := cast(s64) m.x;
+        y := cast(s64) m.y;
+        if x < min_x min_x = x;
+        if y < min_y min_y = y;
+        if x + cast(s64) m.w > max_x max_x = x + cast(s64) m.w;
+        if y + cast(s64) m.h > max_y max_y = y + cast(s64) m.h;
+    }
+    return .{ min_x, min_y, max_x - min_x, max_y - min_y }, true;
+}
+
+primary_monitor_rect :: () -> Monitor_Rect, bool {
+    monitors := get_monitors(temp);
+    if monitors.count == 0 return .{}, false;
+
+    for m: monitors {
+        if m.primary return .{ m.x, m.y, m.w, m.h }, true;
+    }
+    m := monitors[0];
+    return .{ m.x, m.y, m.w, m.h }, true;
+}
+
+// Resolves opts.monitor into a root-coordinate rectangle.
+// Returns (rect, present, ok). `present` is false when the option is absent.
+resolve_monitor_option :: (L: *Lua.lua_State, opts_idx: s32) -> Monitor_Rect, bool, bool {
+    push_table_field(L, opts_idx, "monitor");
+    defer Lua.lua_pop(L, 1);
+
+    t := Lua.lua_type(L, -1);
+    if t == LUA_T_NIL return .{}, false, false;
+
+    if t == LUA_T_NUMBER {
+        idx := cast(s64) Lua.lua_tointeger(L, -1);
+        monitors := get_monitors(temp);
+        if idx < 1 || idx > monitors.count {
+            log_error("window.create: monitor index % is out of range (1..%)\n", idx, monitors.count);
+            return .{}, true, false;
+        }
+        m := monitors[idx - 1];
+        return .{ m.x, m.y, m.w, m.h }, true, true;
+    }
+
+    if t == LUA_T_STRING {
+        name := Lua.to_string(L, -1);
+        monitors := get_monitors(temp);
+
+        if name == "all" {
+            rect, ok := monitors_bounds(monitors);
+            if !ok {
+                log_error("window.create: no monitors found for monitor='all'\n");
+                return .{}, true, false;
+            }
+            return rect, true, true;
+        }
+
+        if name == "primary" {
+            if monitors.count == 0 {
+                log_error("window.create: no monitors found for monitor='primary'\n");
+                return .{}, true, false;
+            }
+            for m: monitors {
+                if m.primary return .{ m.x, m.y, m.w, m.h }, true, true;
+            }
+            m := monitors[0];
+            return .{ m.x, m.y, m.w, m.h }, true, true;
+        }
+
+        for m: monitors {
+            if m.name == name return .{ m.x, m.y, m.w, m.h }, true, true;
+        }
+        log_error("window.create: unknown monitor '%'\n", name);
+        return .{}, true, false;
+    }
+
+    if t == LUA_T_TABLE {
+        x := opt_table_int(L, -1, "x", 0);
+        y := opt_table_int(L, -1, "y", 0);
+        w := opt_table_int(L, -1, "w", 0);
+        h := opt_table_int(L, -1, "h", 0);
+        if w <= 0 || h <= 0 {
+            log_error("window.create: monitor table needs x, y, w, h\n");
+            return .{}, true, false;
+        }
+        return .{ x, y, w, h }, true, true;
+    }
+
+    log_error("window.create: monitor must be a number, string, or monitor table\n");
+    return .{}, true, false;
+}
+
+window_rect_from_opts :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool) -> Window_Rect, bool {
+    x: s64 = 0;
+    y: s64 = 0;
+    w: s64 = 800;
+    h: s64 = 600;
+    fullscreen := false;
+    monitor := Monitor_Rect.{};
+    has_monitor := false;
+
+    if has_opts {
+        x = opt_table_int(L, opts_idx, "x", 0);
+        y = opt_table_int(L, opts_idx, "y", 0);
+        w = opt_table_int(L, opts_idx, "w", 800);
+        h = opt_table_int(L, opts_idx, "h", 600);
+        fullscreen = opt_table_bool(L, opts_idx, "fullscreen", false);
+
+        rect, present, ok := resolve_monitor_option(L, opts_idx);
+        if present && !ok return .{}, false;
+        if present {
+            monitor = rect;
+            has_monitor = true;
+        }
+    }
+
+    if fullscreen {
+        if !has_monitor {
+            rect, ok := primary_monitor_rect();
+            if !ok {
+                log_error("window.create: no monitors found for fullscreen\n");
+                return .{}, false;
+            }
+            monitor = rect;
+            has_monitor = true;
+        }
+        return .{ monitor.x, monitor.y, monitor.w, monitor.h }, true;
+    }
+
+    if has_monitor {
+        x += monitor.x;
+        y += monitor.y;
+    }
+    return .{ x, y, w, h }, true;
 }
 
 // ============================================================
 // window.* (module functions)
 // ============================================================
 
-// window.create({ x?, y?, w?, h?, title?, msaa?, fps?, override_redirect?, ewmh_type?, wm_class?, strut? }) -> win | nil
-lua_window_create :: (L: *Lua.lua_State) -> s32 #c_call {
-    push_context {
-        x := 0;
-        y := 0;
-        w := 800;
-        h := 600;
-        title := "window";
-        msaa: s32 = 0;
-        override_redirect := false;
+// Creates the window for an already-resolved root-coordinate rectangle. Returns its id (0 on failure).
+create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y, w, h: s64) -> s64 {
+    title := "window";
+    msaa: s32 = 0;
+    override_redirect := false;
 
-        has_opts := Lua.lua_type(L, 1) == LUA_T_TABLE;
-        if has_opts {
-            x                 = cast(int) opt_table_int(L, 1, "x", 0);
-            y                 = cast(int) opt_table_int(L, 1, "y", 0);
-            w                 = cast(int) opt_table_int(L, 1, "w", 800);
-            h                 = cast(int) opt_table_int(L, 1, "h", 600);
-            title             = opt_table_string(L, 1, "title", "window");
-            msaa              = cast(s32) opt_table_int(L, 1, "msaa", 0);
-            override_redirect = opt_table_bool(L, 1, "override_redirect", false);
+    if has_opts {
+        title             = opt_table_string(L, opts_idx, "title", "window");
+        msaa              = cast(s32) opt_table_int(L, opts_idx, "msaa", 0);
+        override_redirect = opt_table_bool(L, opts_idx, "override_redirect", false);
 
-            push_table_field(L, 1, "fps");
-            if Lua.lua_isnumber(L, -1) {
-                g_target_fps = cast(s64) Lua.lua_tointeger(L, -1);
-            }
-            Lua.lua_pop(L, 1);
+        push_table_field(L, opts_idx, "fps");
+        if Lua.lua_isnumber(L, -1) {
+            g_target_fps = cast(s64) Lua.lua_tointeger(L, -1);
         }
+        Lua.lua_pop(L, 1);
+    }
 
-        raw_win, ok := create_cwindow(w, h, title, x = x, y = y, wanted_msaa = msaa, override_redirect = override_redirect);
-        if !ok {
-            log_error("window.create: failed to create %x% window '%'\n", w, h, title);
-            Lua.lua_pushnil(L);
-            return 1;
-        }
+    raw_win, ok := create_cwindow(cast(int) w, cast(int) h, title, x = cast(int) x, y = cast(int) y, wanted_msaa = msaa, override_redirect = override_redirect, map = false);
+    if !ok {
+        log_error("window.create: failed to create %x% window '%'\n", w, h, title);
+        return 0;
+    }
 
-        win := New(CWindow);
-        win.* = raw_win;
+    win := New(CWindow);
+    win.* = raw_win;
 
-        slot := -1;
-        for g_windows if !it { slot = it_index; break; }
-        if slot < 0 {
-            array_add(*g_windows, win);
-            slot = g_windows.count - 1;
-        } else {
-            g_windows[slot] = win;
-        }
-        id := slot + 1;
-        g_ever_had_window = true;
+    slot := -1;
+    for g_windows if !it { slot = it_index; break; }
+    if slot < 0 {
+        array_add(*g_windows, win);
+        slot = g_windows.count - 1;
+    } else {
+        g_windows[slot] = win;
+    }
+    id := slot + 1;
+    g_ever_had_window = true;
 
-        // Ensure a GL context is active immediately so init() can create Surface/buffer objects right away.
-        if g_active_window_id == 0 {
-            g_active_window_id = id;
-            Simp.set_render_target(win.window, .LEFT_HANDED);
-            shaders_poll_reload();
-        }
+    // Ensure a GL context is active immediately so init() can create Surface/buffer objects right away.
+    if g_active_window_id == 0 {
+        g_active_window_id = id;
+        Simp.set_render_target(win.window, .LEFT_HANDED);
+        shaders_poll_reload();
+    }
 
-        if has_opts {
-            // ewmh_type = "dock" or ewmh_type = { "dock", "utility" }
-            push_table_field(L, 1, "ewmh_type");
-            et := Lua.lua_type(L, -1);
-            flags: EWMH_Window_Type;
-            if et == LUA_T_STRING {
+    if has_opts {
+        // ewmh_type = "dock" or ewmh_type = { "dock", "utility" }
+        push_table_field(L, opts_idx, "ewmh_type");
+        et := Lua.lua_type(L, -1);
+        flags: EWMH_Window_Type;
+        if et == LUA_T_STRING {
+            name := Lua.to_string(L, -1);
+            flag, fok := parse_ewmh_type(name);
+            if fok flags |= flag;
+            else log_error("Unknown EWMH window type: '%'\n", name);
+        } else if et == LUA_T_TABLE {
+            tbl_idx := Lua.lua_gettop(L);
+            i: s32 = 1;
+            while true {
+                Lua.lua_rawgeti(L, tbl_idx, i);
+                if Lua.lua_type(L, -1) != LUA_T_STRING {
+                    Lua.lua_pop(L, 1);
+                    break;
+                }
                 name := Lua.to_string(L, -1);
                 flag, fok := parse_ewmh_type(name);
                 if fok flags |= flag;
                 else log_error("Unknown EWMH window type: '%'\n", name);
-            } else if et == LUA_T_TABLE {
-                tbl_idx := Lua.lua_gettop(L);
-                i: s32 = 1;
-                while true {
-                    Lua.lua_rawgeti(L, tbl_idx, i);
-                    if Lua.lua_type(L, -1) != LUA_T_STRING {
-                        Lua.lua_pop(L, 1);
-                        break;
-                    }
-                    name := Lua.to_string(L, -1);
-                    flag, fok := parse_ewmh_type(name);
-                    if fok flags |= flag;
-                    else log_error("Unknown EWMH window type: '%'\n", name);
-                    Lua.lua_pop(L, 1);
-                    i += 1;
-                }
-            }
-            Lua.lua_pop(L, 1);
-            if flags != 0 set_ewmh_window_type(win, flags);
-
-            // wm_class = { "res_name", "res_class" }
-            push_table_field(L, 1, "wm_class");
-            if Lua.lua_type(L, -1) == LUA_T_TABLE {
-                tbl_idx := Lua.lua_gettop(L);
-                Lua.lua_rawgeti(L, tbl_idx, 1);
-                res_name := ifx Lua.lua_type(L, -1) == LUA_T_STRING then copy_string(Lua.to_string(L, -1),, temp) else "";
                 Lua.lua_pop(L, 1);
-
-                Lua.lua_rawgeti(L, tbl_idx, 2);
-                res_class := ifx Lua.lua_type(L, -1) == LUA_T_STRING then copy_string(Lua.to_string(L, -1),, temp) else "";
-                Lua.lua_pop(L, 1);
-
-                if res_name.count > 0 && res_class.count > 0 {
-                    set_wm_class(win, res_name, res_class);
-                }
+                i += 1;
             }
+        }
+        Lua.lua_pop(L, 1);
+        if flags != 0 set_ewmh_window_type(win, flags);
+
+        // wm_class = { "res_name", "res_class" }
+        push_table_field(L, opts_idx, "wm_class");
+        if Lua.lua_type(L, -1) == LUA_T_TABLE {
+            tbl_idx := Lua.lua_gettop(L);
+            Lua.lua_rawgeti(L, tbl_idx, 1);
+            res_name := ifx Lua.lua_type(L, -1) == LUA_T_STRING then copy_string(Lua.to_string(L, -1),, temp) else "";
             Lua.lua_pop(L, 1);
 
-            // strut = { edge = "top", thickness = 32, start = 0, stop = -1 }
-            push_table_field(L, 1, "strut");
-            if Lua.lua_type(L, -1) == LUA_T_TABLE {
-                tbl_idx := Lua.lua_gettop(L);
-                edge_name := opt_table_string(L, tbl_idx, "edge", "");
-                edge, eok := parse_strut_edge(edge_name);
-                thickness := opt_table_int(L, tbl_idx, "thickness", 0);
-                start_pos := opt_table_int(L, tbl_idx, "start", 0);
-                stop_pos  := opt_table_int(L, tbl_idx, "stop", -1);
-                if eok && thickness > 0 {
-                    set_strut(win, edge, thickness, start_pos, stop_pos);
-                }
+            Lua.lua_rawgeti(L, tbl_idx, 2);
+            res_class := ifx Lua.lua_type(L, -1) == LUA_T_STRING then copy_string(Lua.to_string(L, -1),, temp) else "";
+            Lua.lua_pop(L, 1);
+
+            if res_name.count > 0 && res_class.count > 0 {
+                set_wm_class(win, res_name, res_class);
+            }
+        }
+        Lua.lua_pop(L, 1);
+
+        // strut = { edge = "top", thickness = 32, start = 0, stop = -1 }
+        push_table_field(L, opts_idx, "strut");
+        if Lua.lua_type(L, -1) == LUA_T_TABLE {
+            tbl_idx := Lua.lua_gettop(L);
+            edge_name := opt_table_string(L, tbl_idx, "edge", "");
+            edge, eok := parse_strut_edge(edge_name);
+            thickness := opt_table_int(L, tbl_idx, "thickness", 0);
+            start_pos := opt_table_int(L, tbl_idx, "start", 0);
+            stop_pos  := opt_table_int(L, tbl_idx, "stop", -1);
+            if eok && thickness > 0 {
+                set_strut(win, edge, thickness, start_pos, stop_pos);
+            }
+        }
+        Lua.lua_pop(L, 1);
+    }
+
+    if has_opts {
+        accept_input := opt_table_bool(L, opts_idx, "input", true);
+        if opt_table_bool(L, opts_idx, "click_through", false) accept_input = false;
+        if !accept_input set_window_input_enabled(win, false);
+    }
+
+    // Map only after WM_CLASS, _NET_WM_WINDOW_TYPE, strut and input shape are set
+    // so the WM sees them at map time.
+    show_window(win);
+
+    return id;
+}
+
+// window.create({ x?, y?, w?, h?, title?, msaa?, fps?, override_redirect?, ewmh_type?, wm_class?, strut?, monitor?, fullscreen?, input?, click_through? }) -> win | nil
+lua_window_create :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        has_opts := Lua.lua_type(L, 1) == LUA_T_TABLE;
+        rect, ok := window_rect_from_opts(L, 1, has_opts);
+        if !ok {
+            Lua.lua_pushnil(L);
+            return 1;
+        }
+
+        id := create_window_in_rect(L, 1, has_opts, rect.x, rect.y, rect.w, rect.h);
+        if id == 0 {
+            Lua.lua_pushnil(L);
+            return 1;
+        }
+        push_window_object(L, id);
+    }
+    return 1;
+}
+
+// window.create_mirror({ ...same options as window.create... }) -> { win, ... }
+// Creates one window per targeted monitor. `monitor` omitted or "all" targets every monitor;
+// a specific index/name/table targets just that monitor.
+lua_window_create_mirror :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        has_opts := Lua.lua_type(L, 1) == LUA_T_TABLE;
+
+        rects: [..] Monitor_Rect;
+        defer array_free(rects);
+
+        all_monitors := true;
+        if has_opts {
+            push_table_field(L, 1, "monitor");
+            t := Lua.lua_type(L, -1);
+            if t == LUA_T_NIL {
+                all_monitors = true;
+            } else if t == LUA_T_STRING && Lua.to_string(L, -1) == "all" {
+                all_monitors = true;
+            } else {
+                all_monitors = false;
             }
             Lua.lua_pop(L, 1);
         }
 
-        push_window_object(L, id);
+        if all_monitors {
+            monitors := get_monitors(temp);
+            if monitors.count == 0 {
+                log_error("window.create_mirror: no monitors found\n");
+                Lua.lua_pushnil(L);
+                return 1;
+            }
+            for m: monitors {
+                array_add(*rects, Monitor_Rect.{ m.x, m.y, m.w, m.h });
+            }
+        } else {
+            rect, present, ok := resolve_monitor_option(L, 1);
+            if !present || !ok {
+                Lua.lua_pushnil(L);
+                return 1;
+            }
+            array_add(*rects, rect);
+        }
+
+        fullscreen := ifx has_opts then opt_table_bool(L, 1, "fullscreen", false) else false;
+        base_x     := ifx has_opts then opt_table_int(L, 1, "x", 0)       else cast(s64) 0;
+        base_y     := ifx has_opts then opt_table_int(L, 1, "y", 0)       else cast(s64) 0;
+        base_w     := ifx has_opts then opt_table_int(L, 1, "w", 800)     else cast(s64) 800;
+        base_h     := ifx has_opts then opt_table_int(L, 1, "h", 600)     else cast(s64) 600;
+
+        Lua.lua_createtable(L, cast(s32) rects.count, 0);
+        out_idx: s32 = 0;
+        for r: rects {
+            x, y, w, h: s64;
+            if fullscreen {
+                x = r.x;
+                y = r.y;
+                w = r.w;
+                h = r.h;
+            } else {
+                x = r.x + base_x;
+                y = r.y + base_y;
+                w = base_w;
+                h = base_h;
+            }
+
+            id := create_window_in_rect(L, 1, has_opts, x, y, w, h);
+            if id != 0 {
+                push_window_object(L, id);
+                out_idx += 1;
+                Lua.lua_rawseti(L, -2, out_idx);
+            }
+        }
+
+        if out_idx == 0 {
+            Lua.lua_pop(L, 1);
+            Lua.lua_pushnil(L);
+        }
     }
     return 1;
 }
@@ -403,6 +665,14 @@ lua_window_set_fps :: (L: *Lua.lua_State) -> s32 #c_call {
 lua_window_get_fps :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         Lua.lua_pushinteger(L, g_target_fps);
+    }
+    return 1;
+}
+
+// window.get_time() -> seconds since program start
+lua_window_get_time :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        Lua.lua_pushnumber(L, seconds_since_init());
     }
     return 1;
 }
@@ -471,13 +741,42 @@ lua_win_show :: (L: *Lua.lua_State) -> s32 #c_call {
     return 0;
 }
 
-// win:hide()
+// win:hide() / win:unmap()
 lua_win_hide :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         win, _ := lua_get_window_arg(L, 1);
         if win hide_window(win);
     }
     return 0;
+}
+
+// win:set_input_enabled(bool)
+lua_win_set_input_enabled :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        win, _ := lua_get_window_arg(L, 1);
+        Lua.luaL_checktype(L, 2, LUA_T_BOOLEAN);
+        if win set_window_input_enabled(win, Lua.to_bool(L, 2));
+    }
+    return 0;
+}
+
+// win:set_click_through(bool)
+lua_win_set_click_through :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        win, _ := lua_get_window_arg(L, 1);
+        Lua.luaL_checktype(L, 2, LUA_T_BOOLEAN);
+        if win set_window_input_enabled(win, !Lua.to_bool(L, 2));
+    }
+    return 0;
+}
+
+// win:is_input_enabled() -> bool
+lua_win_is_input_enabled :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        win, _ := lua_get_window_arg(L, 1);
+        Lua.push_bool(L, win != null && win.accepts_input);
+    }
+    return 1;
 }
 
 // win:begin_drawing(r?, g?, b?, a?)  -- binds window; clears only if color args are provided
@@ -565,6 +864,14 @@ lua_win_get_pos :: (L: *Lua.lua_State) -> s32 #c_call {
         }
     }
     return 2;
+}
+
+// win:get_time() -> seconds since program start
+lua_win_get_time :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        Lua.lua_pushnumber(L, seconds_since_init());
+    }
+    return 1;
 }
 
 // win:set_size(w, h)
@@ -812,16 +1119,23 @@ register_window_metatable :: (L: *Lua.lua_State) {
         .{ "destroy",             lua_win_destroy },
         .{ "show",                lua_win_show },
         .{ "hide",                lua_win_hide },
+        .{ "map",                 lua_win_show },
+        .{ "unmap",               lua_win_hide },
+        .{ "set_input_enabled",   lua_win_set_input_enabled },
+        .{ "set_click_through",   lua_win_set_click_through },
+        .{ "is_input_enabled",    lua_win_is_input_enabled },
         .{ "begin_drawing",       lua_win_begin_drawing },
         .{ "clear",               lua_win_clear },
         .{ "end_drawing",         lua_win_end_drawing },
         .{ "set_pos",             lua_win_set_pos },
         .{ "get_pos",             lua_win_get_pos },
+        .{ "get_time",            lua_win_get_time },
         .{ "set_size",            lua_win_set_size },
         .{ "get_size",            lua_win_get_size },
         .{ "set_title",           lua_win_set_title },
         .{ "set_ewmh_type",       lua_win_set_ewmh_type },
         .{ "set_wm_class",        lua_win_set_wm_class },
+        .{ "set_wmclass",         lua_win_set_wm_class },
         .{ "set_strut",           lua_win_set_strut },
         .{ "clear_strut",         lua_win_clear_strut },
         .{ "is_focused",          lua_win_is_focused },
@@ -864,10 +1178,12 @@ window_bindings_register :: (L: *Lua.lua_State) {
     ]);
 
     register_module(L, "window", .[
-        .{ "create",  lua_window_create },
-        .{ "set_fps", lua_window_set_fps },
-        .{ "get_fps", lua_window_get_fps },
-        .{ "quit",    lua_window_quit },
+        .{ "create",        lua_window_create },
+        .{ "create_mirror", lua_window_create_mirror },
+        .{ "set_fps",       lua_window_set_fps },
+        .{ "get_fps",       lua_window_get_fps },
+        .{ "get_time",      lua_window_get_time },
+        .{ "quit",          lua_window_quit },
     ]);
 
     register_module(L, "mouse", .[

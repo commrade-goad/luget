@@ -22,6 +22,7 @@ CWindow :: struct {
     height:     s64;
     focused:    bool;
     quit:       bool;
+    accepts_input: bool;
 
     mouse_x:        s32;
     mouse_y:        s32;
@@ -38,6 +39,8 @@ CWindow :: struct {
     root:            Window;
     occluding_rects: [..] Rect;
     stacking_dirty:  bool;
+
+    dirty:           bool;   // needs a frame: an Expose, input, a resize. Cleared when it is drawn.
 };
 
 EWMH_Window_Type :: enum_flags {
@@ -111,6 +114,42 @@ g_xrr_query_extension:    XRRQueryExtension_Fn;
 g_xrr_query_version:      XRRQueryVersion_Fn;
 g_xrr_get_monitors:       XRRGetMonitors_Fn;
 g_xrr_free_monitors:      XRRFreeMonitors_Fn;
+XRRSelectInput_Fn :: #type (dpy: *Display, window: Window, mask: s32) -> void #c_call;
+g_xrr_select_input:       XRRSelectInput_Fn;
+g_randr_event_base:       s32 = -1;  // -1: not listening (no RandR, or not set up yet)
+g_randr_listening:        bool;
+
+// XShape (libXext) for click-through windows: an empty ShapeInput region makes input pass through.
+XShapeQueryExtension_Fn :: #type (dpy: *Display, event_base: *s32, error_base: *s32) -> s32 #c_call;
+XShapeCombineRectangles_Fn :: #type (dpy: *Display, dest: Window, dest_kind: s32, x_off: s32, y_off: s32, rects: *XRectangle, n_rects: s32, op: s32, ordering: s32) -> void #c_call;
+XShapeCombineMask_Fn :: #type (dpy: *Display, dest: Window, dest_kind: s32, x_off: s32, y_off: s32, src: Pixmap, op: s32) -> void #c_call;
+
+XSHAPE_INPUT :: 2;
+XSHAPE_SET   :: 0;
+
+g_xshape_checked:             bool;
+g_xshape_available:           bool;
+g_xshape_handle:              *void;
+g_xshape_query_extension:     XShapeQueryExtension_Fn;
+g_xshape_combine_rectangles:  XShapeCombineRectangles_Fn;
+g_xshape_combine_mask:        XShapeCombineMask_Fn;
+
+ensure_xshape_loaded :: (display: *Display) -> bool {
+    if !g_xshape_checked {
+        g_xshape_checked = true;
+        g_xshape_handle = dlopen("libXext.so.6", RTLD_LAZY);
+        if g_xshape_handle {
+            g_xshape_query_extension    = cast(XShapeQueryExtension_Fn)    dlsym(g_xshape_handle, "XShapeQueryExtension");
+            g_xshape_combine_rectangles = cast(XShapeCombineRectangles_Fn) dlsym(g_xshape_handle, "XShapeCombineRectangles");
+            g_xshape_combine_mask       = cast(XShapeCombineMask_Fn)       dlsym(g_xshape_handle, "XShapeCombineMask");
+        }
+        if g_xshape_query_extension && g_xshape_combine_rectangles && g_xshape_combine_mask {
+            event_base, error_base: s32;
+            g_xshape_available = g_xshape_query_extension(display, *event_base, *error_base) != 0;
+        }
+    }
+    return g_xshape_available;
+}
 
 ensure_x_display :: () -> *Display {
     if !x_global_display {
@@ -128,6 +167,7 @@ ensure_xrandr_loaded :: () -> bool {
             g_xrr_query_version   = cast(XRRQueryVersion_Fn)   dlsym(g_xrandr_handle, "XRRQueryVersion");
             g_xrr_get_monitors    = cast(XRRGetMonitors_Fn)    dlsym(g_xrandr_handle, "XRRGetMonitors");
             g_xrr_free_monitors   = cast(XRRFreeMonitors_Fn)   dlsym(g_xrandr_handle, "XRRFreeMonitors");
+            g_xrr_select_input    = cast(XRRSelectInput_Fn)    dlsym(g_xrandr_handle, "XRRSelectInput");
         }
     }
     return g_xrr_query_extension != null && g_xrr_query_version != null &&
@@ -214,7 +254,8 @@ create_cwindow :: (
     y := 0,
     parent: Window = 0,
     wanted_msaa: s32 = 0,
-    override_redirect := false
+    override_redirect := false,
+    map := true
 ) -> CWindow, bool {
     win: CWindow;
     if width <= 0 || height <= 0 || width > 0x7fffffff || height > 0x7fffffff return win, false;
@@ -318,7 +359,7 @@ create_cwindow :: (
 
     // Position before mapping so the window manager never shows a frame at (0, 0).
     XMoveWindow(display, window, cast(s32) x, cast(s32) y);
-    XMapWindow(display, window);
+    if map XMapWindow(display, window);
     XFlush(display);
 
     win.display    = display;
@@ -329,6 +370,7 @@ create_cwindow :: (
     win.y          = y;
     win.width      = width;
     win.height     = height;
+    win.accepts_input = true;
 
     // Subscribe to root events once/idempotently so stacking updates fire for every window
     root_attr: XWindowAttributes;
@@ -412,6 +454,27 @@ hide_window :: (win: *CWindow) {
     XFlush(win.display);
 }
 
+// When enabled is false, sets an empty XShape input region so pointer/keyboard input
+// passes through to windows underneath (the window still renders normally).
+set_window_input_enabled :: (win: *CWindow, enabled: bool) -> bool {
+    if !win.display || !win.window return false;
+    if !ensure_xshape_loaded(win.display) {
+        log_error("window: XShape extension unavailable; cannot change input passthrough\n");
+        return false;
+    }
+
+    if enabled {
+        // Restore the default input shape (the full window rectangle).
+        g_xshape_combine_mask(win.display, win.window, XSHAPE_INPUT, 0, 0, None, XSHAPE_SET);
+    } else {
+        // Empty input region: clicks and motion pass through the window.
+        g_xshape_combine_rectangles(win.display, win.window, XSHAPE_INPUT, 0, 0, null, 0, XSHAPE_SET, Unsorted);
+    }
+    win.accepts_input = enabled;
+    XFlush(win.display);
+    return true;
+}
+
 set_window_title :: (win: *CWindow, title: string) {
     if !win.display || !win.window return;
     XStoreName(win.display, win.window, temp_c_string(title));
@@ -491,9 +554,24 @@ mark_all_stacking_dirty :: (windows: [] *CWindow) {
     }
 }
 
+// Monitors plugged in or out, modes changed: RandR tells the root window. Done once, when the
+// first window exists. The event arrives as `g_monitors_changed`, which main hands to the script
+// as on_monitors_changed().
+monitor_events_init :: (display: *Display) {
+    if g_randr_listening return;
+    g_randr_listening = true;
+    if !ensure_xrandr_loaded() || !g_xrr_select_input return;
+    event_base, error_base: s32;
+    if g_xrr_query_extension(display, *event_base, *error_base) == 0 return;
+    // ScreenChange (1), CrtcChange (2), OutputChange (4)
+    g_xrr_select_input(display, DefaultRootWindow(display), 1 | 2 | 4);
+    g_randr_event_base = event_base;
+}
+
 poll_events :: (windows: [] *CWindow) {
     if windows.count == 0 || !x_global_display return;
     display := x_global_display;
+    monitor_events_init(display);
 
     for win: windows {
         if !win continue;
@@ -511,6 +589,22 @@ poll_events :: (windows: [] *CWindow) {
 
         // Let the input method eat events it handles itself (dead keys, compose, IME)
         if XFilterEvent(*event, None) != 0 continue;
+
+        // RRScreenChangeNotify and RRNotify
+        if g_randr_event_base >= 0 && (event.type == g_randr_event_base || event.type == g_randr_event_base + 1) {
+            g_monitors_changed = true;
+            continue;
+        }
+
+        // Whatever the window did or was done to: it needs a frame. Exposure is the one that matters
+        // for a window that is not animating: it is what shows the contents again after something
+        // covered it, or after the server dropped them.
+        if event.type == Expose || event.type == MotionNotify || event.type == KeyPress || event.type == KeyRelease
+            || event.type == ButtonPress || event.type == ButtonRelease || event.type == FocusIn
+            || event.type == FocusOut || event.type == ConfigureNotify || event.type == MapNotify {
+            dirty_window := find_window_by_xid(windows, event.xany.window);
+            if dirty_window dirty_window.dirty = true;
+        }
 
         if event.type == {
             case ConfigureNotify;
@@ -548,6 +642,11 @@ poll_events :: (windows: [] *CWindow) {
             if win {
                 win.focused = false;
                 array_reset_keeping_memory(*win.keys_down);
+                // We may lose the matching release if focus changes mid-press (e.g. Alt-Tab).
+                win.mouse_down     = .[false, false, false];
+                win.mouse_pressed  = .[false, false, false];
+                win.mouse_released = .[false, false, false];
+                win.wheel_delta    = 0;
                 if win.xic XUnsetICFocus(win.xic);
             }
 
@@ -570,7 +669,7 @@ poll_events :: (windows: [] *CWindow) {
                 }
             }
 
-            if !(event.xkey.state & (ControlMask | Mod1Mask)) {
+            if !(event.xkey.state & (ControlMask | Mod1Mask | Mod4Mask)) {
                 buf: [64] u8;
                 len: s32;
                 if win.xic {

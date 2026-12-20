@@ -71,7 +71,7 @@ end
 
 -- Accepts a Surface, a raw buffer handle, or { buf = handle }.
 function Surface:set_texture(name, buf, slot)
-    self.uniforms[name] = { buf, slot or 0, __kind = "texture" }
+    self.uniforms[name] = { buf, slot, __kind = "texture" }
     return self
 end
 
@@ -90,7 +90,9 @@ local function texture_handle(v)
 end
 
 local function apply_uniforms(sh, uniforms)
-    local tex_slot = 0
+    local used_slots = {}
+    local auto_textures = {}
+
     for name, args in pairs(uniforms) do
         local kind = args.__kind
         local n = #args
@@ -98,11 +100,16 @@ local function apply_uniforms(sh, uniforms)
 
         if kind == "texture" then
             local handle = texture_handle(v1)
-            local slot = args[2] or tex_slot
             if handle then
-                shader.set_texture(sh, name, handle, slot)
-                if slot >= tex_slot then tex_slot = slot + 1 end
+                if args[2] ~= nil then
+                    shader.set_texture(sh, name, handle, args[2])
+                    used_slots[args[2]] = true
+                else
+                    auto_textures[#auto_textures + 1] = { name, handle }
+                end
             end
+        elseif kind == nil and n == 1 and type(v1) == "table" and v1.buf then
+            auto_textures[#auto_textures + 1] = { name, v1.buf }
         elseif kind == "int" then
             local value = v1
             if type(value) == "boolean" then value = value and 1 or 0 end
@@ -120,9 +127,6 @@ local function apply_uniforms(sh, uniforms)
                 shader.set_float(sh, name, v1)
             elseif type(v1) == "boolean" then
                 shader.set_int(sh, name, v1 and 1 or 0)
-            elseif type(v1) == "table" and v1.buf then
-                shader.set_texture(sh, name, v1.buf, tex_slot)
-                tex_slot = tex_slot + 1
             end
         elseif n == 2 then
             shader.set_vec2(sh, name, args[1], args[2])
@@ -131,6 +135,15 @@ local function apply_uniforms(sh, uniforms)
         elseif n == 4 then
             shader.set_vec4(sh, name, args[1], args[2], args[3], args[4])
         end
+    end
+
+    local tex_slot = 0
+    for i = 1, #auto_textures do
+        while used_slots[tex_slot] do tex_slot = tex_slot + 1 end
+        local entry = auto_textures[i]
+        shader.set_texture(sh, entry[1], entry[2], tex_slot)
+        used_slots[tex_slot] = true
+        tex_slot = tex_slot + 1
     end
 end
 
@@ -196,7 +209,9 @@ register_builtin_surface :: (L: *Lua.lua_State) {
 // draw.*
 // ============================================================
 
+// r, g, b, a (numbers, a defaults to 1), or one "#rrggbb" / "#rrggbbaa" string.
 draw_color :: (L: *Lua.lua_State, first: s32) -> Vector4 {
+    if Lua.lua_type(L, first) == LUA_T_STRING return parse_hex_color(Lua.to_string(L, first));
     return .{
         cast(float) Lua.luaL_optnumber(L, first + 0, 1.0),
         cast(float) Lua.luaL_optnumber(L, first + 1, 1.0),
@@ -432,6 +447,7 @@ lua_shader_load :: (L: *Lua.lua_State) -> s32 #c_call {
             }
         }
 
+        watch_path(path); // edits reload it: inotify wakes the loop
         entry := New(Shader_Entry);
         entry.path    = copy_string(path);
         entry.pending = true;
@@ -790,7 +806,11 @@ graphics_bindings_register :: (L: *Lua.lua_State) {
         .{ "rect",   lua_draw_rect },
         .{ "circle", lua_draw_circle },
         .{ "line",   lua_draw_line },
+        .{ "text",         lua_draw_text },
+        .{ "text_wrapped", lua_draw_text_wrapped },
     ]);
+
+    font_bindings_register(L);
 
     register_module(L, "shader", .[
         .{ "load",        lua_shader_load },
