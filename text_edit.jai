@@ -178,10 +178,13 @@ function TextBox:update(win)
   local changed = false
   local typed = win:get_text()
   if typed and typed ~= "" and self:insert(typed) then changed = true end
-  if win:is_key_pressed("backspace") and self:backspace() then changed = true end
-  if win:is_key_pressed("Delete") and self:delete() then changed = true end
-  if win:is_key_pressed("left") then self:left() end
-  if win:is_key_pressed("right") then self:right() end
+  local function held(key)
+    return win:is_key_pressed(key) or win:is_key_repeated(key)
+  end
+  if held("backspace") and self:backspace() then changed = true end
+  if held("Delete") and self:delete() then changed = true end
+  if held("left") then self:left() end
+  if held("right") then self:right() end
   if win:is_key_pressed("Home") then self:home() end
   if win:is_key_pressed("End") then self:finish() end
   if self.multiline and win:is_key_pressed("enter") and self:insert("\n") then changed = true end

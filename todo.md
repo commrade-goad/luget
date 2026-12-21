@@ -1,4 +1,4 @@
-### 1. ;;PARTIAL;; Drawing Primitives (Jai + Lua)
+### 1. ;;DONE;; Drawing Primitives (Jai + Lua)
 
 * [x] **`draw_rect(x, y, w, h, r, g, b, a)`** — wrapper around `Simp.set_shader_for_color()` + `Simp.immediate_quad(...)`
 * [ ] **`draw_rect_outline(x, y, w, h, thickness, r, g, b, a)`** — 4 quads (useful for borders & debugging layouts)
@@ -43,18 +43,10 @@
 
 
 
-### 1. Core Graphics (Jai)
-
-* **Images & textures:** `image.load` / `image.size` / `draw.image` / `image.destroy` (handling straight-alpha vs. premultiplied and V-flip mismatch), plus extending `shader.set_texture` beyond `buffer_get` so image handles work as shader uniforms.
-* **Zero-FBO shader quad:** `draw.shader_rect` backed by a `1x1` white texture so standalone rounded rects, pills, and borders don't need an FBO `Surface`.
-* **Sampler wrap & filter:** `buffer.set_wrap` (`GL_CLAMP_TO_EDGE` vs. `GL_REPEAT`) and `buffer.set_filter` so separable blurs and shadows don't bleed opposite edges.
-* **Scissor / clip stack:** `draw.push_clip` / `draw.pop_clip` with nested intersection, `Simp.immediate_flush()`, bottom-left `glScissor` Y-flip, and scoping across `g_target_stack`.
 
 ### 2. X11 Shell, Workspaces & Input (Jai)
 
-* **Window/WM hooks:** partial `win:set_input_rects` (full-window click-through is already done), `WM_HINTS.input` for non-focus-stealing bars, cursor shapes (`XCreateFontCursor` / `XDefineCursor`), `_NET_WM_STATE` / `_NET_WM_DESKTOP`, `raise` / `lower` / `focus`, and per-monitor default span in `set_strut` (currently defaults to full virtual screen width/height).
-* **Input & IPC:** `EnterWindowMask` / `LeaveWindowMask` (`win:is_hovered()`), `mouse.get_global_pos()`, `keys_repeat` for non-text editing keys (`Backspace`, `Left`, `Right`, etc.—printable repeats already flow through `text_input`), extended `parse_keysym` aliases + `win:has_mod()`, and an IPC toggle channel (`SIGUSR1` self-pipe or socket).
-* **`workspace`:** watch EWMH root properties (`_NET_NUMBER_OF_DESKTOPS`, `_NET_CURRENT_DESKTOP`, `_NET_DESKTOP_NAMES`, `_NET_CLIENT_LIST`, `_NET_CLIENT_LIST_STACKING`, `_NET_ACTIVE_WINDOW`) and per-client `_NET_WM_DESKTOP` (`0xFFFFFFFF` = all desktops) via `PropertyNotify`; switch workspaces by sending a `_NET_CURRENT_DESKTOP` `ClientMessage` to root with `data.l[0]` set to the target index.
+* **IPC:** so we can tell the lua script from outside to do X action
 * **`idler`:** `dlopen` `libXss.so.1` (`XScreenSaverAllocInfo` / `XScreenSaverQueryInfo` reading `info->idle` in ms) for simple polling, or use the `XSync` `IDLETIME` system counter (`XSyncQueryExtension` / `XSyncListSystemCounters`) inside `libXext.so.6` (already loaded for `XShape`) for alarm-driven wakeups; pair with `org.freedesktop.login1.Manager`'s `PrepareForSleep` signal over D-Bus so a locker triggers before suspend (`true`) and resets on resume (`false`).
 
 ### 3. D-Bus & System Services (Jai)

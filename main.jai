@@ -260,6 +260,7 @@ main :: () {
 
         if live_windows.count > 0 poll_events(live_windows);
         reset_temporary_storage();
+        workspace_poll(L);
 
         if fonts_poll() g_redraw = true;   // a fallback glyph arrived
         if jobs_pump(now) g_redraw = true; // a command finished (and its callback ran)
@@ -303,10 +304,12 @@ main :: () {
         frame_due := now >= next_frame && (g_animating || g_redraw);
 
         // update() runs once per frame when animating, and on every wake-up when idle.
+        updated := false;
         if frame_due || !g_animating {
             dt := now - last_update;
             last_update = now;
             script_call(L, *script, "update", dt);
+            updated = true;
         }
 
         if frame_due && window_any_open() {
@@ -318,6 +321,9 @@ main :: () {
             next_frame = max(next_frame + interval, now); // steady rate, no catching up after a long frame
             if next_frame > now + interval next_frame = now + interval;
         }
+
+        // Input edge flags stay valid through render() of the frame that consumed them.
+        if updated clear_frame_input_edges();
     }
 
     script_call(L, *script, "shutdown");
@@ -336,6 +342,7 @@ main :: () {
 #import "File_Utilities";
 #import "POSIX";
 Lua :: #import "luajit";
+#load "workspace.jai";
 #load "window.jai";
 #load "window_bindings.jai";
 #load "graphics_bindings.jai";

@@ -26,11 +26,14 @@ CWindow :: struct {
     width:      s64;
     height:     s64;
     focused:    bool;
+    hovered:    bool;
+    focus_pending: bool; // focus() was called before the window was viewable
     quit:       bool;
     accepts_input: bool;
     resizable:  bool;
     coords:     Coord_System;
     background_pixel: u32; // last clear color, painted into newly exposed resize areas
+    cursor:     Cursor;    // current cursor shape, freed when replaced/destroyed
 
     mouse_x:        s32;
     mouse_y:        s32;
@@ -42,6 +45,7 @@ CWindow :: struct {
     keys_down:     [..] KeySym;
     keys_pressed:  [..] KeySym;
     keys_released: [..] KeySym;
+    keys_repeat:   [..] KeySym;
     text_input:    [..] u8;
 
     root:            Window;
@@ -328,7 +332,8 @@ create_cwindow :: (
     native.bit_gravity      = NorthWestGravity; // Keep old pixels at top-left while resizing
     native.event_mask       = KeyPressMask | KeyReleaseMask | ButtonPressMask |
                               ButtonReleaseMask | PointerMotionMask |
-                              StructureNotifyMask | FocusChangeMask | ExposureMask;
+                              StructureNotifyMask | FocusChangeMask | ExposureMask |
+                              EnterWindowMask | LeaveWindowMask | PropertyChangeMask;
 
     valuemask: u64 = CWColormap | CWBorderPixel | CWBackPixel | CWBitGravity | CWEventMask;
     if override_redirect {
@@ -383,12 +388,13 @@ create_cwindow :: (
     win.resizable  = true;
     win.coords     = .PIXELS;
 
-    // Subscribe to root events once/idempotently so stacking updates fire for every window
+    // Subscribe to root events once/idempotently so stacking and EWMH workspace updates fire
+    // for every window.
     root_attr: XWindowAttributes;
     if XGetWindowAttributes(display, root, *root_attr) != 0 {
-        XSelectInput(display, root, root_attr.your_event_mask | SubstructureNotifyMask);
+        XSelectInput(display, root, root_attr.your_event_mask | SubstructureNotifyMask | PropertyChangeMask);
     } else {
-        XSelectInput(display, root, SubstructureNotifyMask);
+        XSelectInput(display, root, SubstructureNotifyMask | PropertyChangeMask);
     }
     win.root           = root;
     win.stacking_dirty = true;
@@ -441,6 +447,10 @@ destroy_cwindow :: (win: *CWindow) {
         XDestroyWindow(win.display, win.window);
         win.window = 0;
     }
+    if win.cursor {
+        XFreeCursor(win.display, win.cursor);
+        win.cursor = 0;
+    }
     if win.colormap {
         XFreeColormap(win.display, win.colormap);
         win.colormap = 0;
@@ -449,6 +459,7 @@ destroy_cwindow :: (win: *CWindow) {
     array_free(win.keys_down);
     array_free(win.keys_pressed);
     array_free(win.keys_released);
+    array_free(win.keys_repeat);
     array_free(win.text_input);
     XFlush(win.display);
 }
@@ -484,6 +495,384 @@ set_window_input_enabled :: (win: *CWindow, enabled: bool) -> bool {
     win.accepts_input = enabled;
     XFlush(win.display);
     return true;
+}
+
+// Replaces the XShape input region with exactly these window-local rectangles. Input is
+// accepted inside them and passes through everywhere else. An empty list is the same as
+// click-through; calling set_window_input_enabled(win, true) restores the whole window.
+set_window_input_rects :: (win: *CWindow, rects: [] Rect) -> bool {
+    if !win.display || !win.window return false;
+    if rects.count == 0 return set_window_input_enabled(win, false);
+    if !ensure_xshape_loaded(win.display) {
+        log_error("window: XShape extension unavailable; cannot set input rectangles\n");
+        return false;
+    }
+
+    xrects: [..] XRectangle;
+    xrects.allocator = temp;
+    for r: rects {
+        if r.w <= 0 || r.h <= 0 continue;
+        // XRectangle uses signed 16-bit coordinates and unsigned 16-bit sizes.
+        x := clamp(r.x, -32768, 32767);
+        y := clamp(r.y, -32768, 32767);
+        w := clamp(r.w, 0, 65535);
+        h := clamp(r.h, 0, 65535);
+        array_add(*xrects, XRectangle.{ x = cast(s16) x, y = cast(s16) y, width = cast(u16) w, height = cast(u16) h });
+    }
+    if xrects.count == 0 return set_window_input_enabled(win, false);
+
+    g_xshape_combine_rectangles(
+        win.display, win.window, XSHAPE_INPUT, 0, 0,
+        xrects.data, cast(s32) xrects.count, XSHAPE_SET, Unsorted);
+    win.accepts_input = true;
+    XFlush(win.display);
+    return true;
+}
+
+// ============================================================
+// Cursor shapes, WM hints and window-manager actions
+// ============================================================
+
+// Returns (glyph, ok) for the cursorfont glyph used by XCreateFontCursor.
+cursor_glyph_for_name :: (name: string) -> u32, bool {
+    lower := to_lower_copy(name,, temp);
+    if lower == {
+        case "default";   #through;
+        case "arrow";     #through;
+        case "left_ptr";  #through;
+        case "normal";    return 68, true;  // XC_left_ptr
+        case "pointer";   #through;
+        case "hand";      #through;
+        case "hand2";     #through;
+        case "link";      return 60, true;  // XC_hand2
+        case "grab";      #through;
+        case "openhand";  #through;
+        case "hand1";     return 58, true;  // XC_hand1
+        case "grabbing";  #through;
+        case "closedhand"; #through;
+        case "fist";      return 60, true;
+        case "text";      #through;
+        case "ibeam";     #through;
+        case "xterm";     #through;
+        case "i-beam";    return 152, true; // XC_xterm
+        case "move";      #through;
+        case "fleur";     #through;
+        case "all-scroll"; return 52, true; // XC_fleur
+        case "crosshair"; #through;
+        case "cross";     return 34, true;  // XC_crosshair
+        case "wait";      #through;
+        case "watch";     #through;
+        case "busy";      return 150, true; // XC_watch
+        case "help";      #through;
+        case "question";  #through;
+        case "question_arrow"; return 92, true; // XC_question_arrow
+        case "ew-resize"; #through;
+        case "h-resize";  #through;
+        case "col-resize"; #through;
+        case "sb_h_double_arrow"; return 108, true;
+        case "ns-resize"; #through;
+        case "v-resize";  #through;
+        case "row-resize"; #through;
+        case "sb_v_double_arrow"; return 116, true;
+        case "nesw-resize"; #through;
+        case "sw-resize"; #through;
+        case "ne-resize"; return 134, true; // XC_top_left_corner
+        case "nwse-resize"; #through;
+        case "se-resize"; #through;
+        case "nw-resize"; return 136, true; // XC_top_right_corner
+        case "sizing";    #through;
+        case "resize";    return 120, true; // XC_sizing
+        case "pencil";    #through;
+        case "edit";      return 86, true;  // XC_pencil
+        case "target";    return 128, true; // XC_target
+        case "cross-reverse"; return 32, true; // XC_cross_reverse
+        case "right_ptr"; return 94, true;  // XC_right_ptr
+        case "center_ptr"; return 22, true; // XC_center_ptr
+        case "plus";      return 90, true;  // XC_plus
+        case "exchange";  return 50, true;  // XC_exchange
+    }
+    return 0, false;
+}
+
+// Creates and applies a cursor from the X cursor font. The old cursor is freed.
+set_window_cursor :: (win: *CWindow, name: string) -> bool {
+    if !win.display || !win.window return false;
+    glyph, ok := cursor_glyph_for_name(name);
+    if !ok {
+        log_error("win:set_cursor: unknown cursor shape '%'\n", name);
+        return false;
+    }
+    new_cursor := XCreateFontCursor(win.display, glyph);
+    if new_cursor == 0 {
+        log_error("win:set_cursor: XCreateFontCursor failed for '%'\n", name);
+        return false;
+    }
+    XDefineCursor(win.display, win.window, new_cursor);
+    if win.cursor != 0 XFreeCursor(win.display, win.cursor);
+    win.cursor = new_cursor;
+    XFlush(win.display);
+    return true;
+}
+
+// Resets the cursor to the parent's/root's default (XUndefineCursor).
+clear_window_cursor :: (win: *CWindow) {
+    if !win.display || !win.window return;
+    XUndefineCursor(win.display, win.window);
+    if win.cursor != 0 {
+        XFreeCursor(win.display, win.cursor);
+        win.cursor = 0;
+    }
+    XFlush(win.display);
+}
+
+// WM_HINTS.input: whether the window manager should assign keyboard focus to this window.
+// Setting it to false gives a bar/tool window that does not steal focus when mapped/clicked.
+set_window_wm_input :: (win: *CWindow, enabled: bool) -> bool {
+    if !win.display || !win.window return false;
+    hints := XGetWMHints(win.display, win.window);
+    if !hints hints = XAllocWMHints();
+    if !hints {
+        log_error("win:set_wm_input: failed to allocate WM_HINTS\n");
+        return false;
+    }
+    defer XFree(hints);
+    hints.flags |= InputHint;
+    hints.input = cast(s32) ifx enabled then 1 else 0;
+    XSetWMHints(win.display, win.window, hints);
+    XFlush(win.display);
+    return true;
+}
+
+get_window_wm_input :: (win: *CWindow) -> bool {
+    if !win.display || !win.window return true;
+    hints := XGetWMHints(win.display, win.window);
+    if !hints return true; // ICCCM default when InputHint is absent
+    defer XFree(hints);
+    if (hints.flags & InputHint) == 0 return true;
+    return hints.input != 0;
+}
+
+// Reinterprets a 32-bit unsigned value (desktop index, 0xFFFFFFFF = "all") as the signed
+// 32-bit data.l[] word expected by XClientMessageEvent without a checked overflow.
+u32_as_s32 :: (v: u32) -> s32 {
+    if v <= 0x7FFFFFFF return cast(s32) v;
+    return -cast(s32) (0xFFFFFFFF - v) - 1;
+}
+
+// EWMH root/child client message helper.
+send_ewmh_client_message :: (
+    win: *CWindow,
+    message_atom: Atom,
+    d0, d1, d2, d3, d4: s32
+) {
+    if !win.display || !win.window return;
+    root := ifx win.root != 0 then win.root else XRootWindow(win.display, XDefaultScreen(win.display));
+
+    event: XEvent;
+    event.xclient.type         = ClientMessage;
+    event.xclient.serial       = 0;
+    event.xclient.send_event   = 1;
+    event.xclient.display      = win.display;
+    event.xclient.window       = win.window;
+    event.xclient.message_type = message_atom;
+    event.xclient.format       = 32;
+    event.xclient.data.l[0]    = d0;
+    event.xclient.data.l[1]    = d1;
+    event.xclient.data.l[2]    = d2;
+    event.xclient.data.l[3]    = d3;
+    event.xclient.data.l[4]    = d4;
+
+    XSendEvent(
+        win.display, root, 0,
+        SubstructureRedirectMask | SubstructureNotifyMask,
+        *event);
+    XFlush(win.display);
+}
+
+state_atom_for_name :: (display: *Display, name: string) -> Atom, bool {
+    lower := to_lower_copy(name,, temp);
+    full: string;
+    if begins_with(lower, "_net_wm_state_") {
+        full = to_upper_copy(lower,, temp);
+    } else {
+        full = tprint("_NET_WM_STATE_%", to_upper_copy(lower,, temp));
+    }
+    atom := XInternAtom(display, temp_c_string(full), 0);
+    return atom, atom != 0;
+}
+
+// Adds/removes an EWMH state atom via a _NET_WM_STATE ClientMessage to the root window.
+// `name` may be a short name ("above", "fullscreen") or a full atom name.
+// "maximized" is a convenience for both MAXIMIZED_VERT and MAXIMIZED_HORZ.
+set_window_state :: (win: *CWindow, name: string, enabled: bool) -> bool {
+    if !win.display || !win.window return false;
+    lower := to_lower_copy(name,, temp);
+    action: s32 = cast(s32) (ifx enabled then 1 else 0); // _NET_WM_STATE_ADD / _NET_WM_STATE_REMOVE
+
+    atom1, atom2: Atom;
+    if lower == "maximized" || lower == "maximized_both" {
+        atom1 = XInternAtom(win.display, "_NET_WM_STATE_MAXIMIZED_VERT", 0);
+        atom2 = XInternAtom(win.display, "_NET_WM_STATE_MAXIMIZED_HORZ", 0);
+    } else {
+        atom1, ok := state_atom_for_name(win.display, name);
+        if !ok {
+            log_error("win:set_state: invalid state name '%'\n", name);
+            return false;
+        }
+        atom2 = 0;
+    }
+
+    message_atom := XInternAtom(win.display, "_NET_WM_STATE", 0);
+    send_ewmh_client_message(win, message_atom, action, cast(s32) atom1, cast(s32) atom2, 1, 0);
+    return true;
+}
+
+// ============================================================
+// X11 property helpers
+// ============================================================
+
+// Reads the whole property. Returns (data, actual_type, format, count, ok); the caller frees
+// `data` with XFree. Xlib hands format-32 items back as native longs (s64 on LP64).
+read_x_property :: (display: *Display, window: Window, atom: Atom) -> *u8, Atom, s32, u64, bool {
+    actual_type: Atom;
+    actual_format: s32;
+    count, remaining: u64;
+    data: *u8;
+
+    status := XGetWindowProperty(
+        display, window, atom, 0, 1 << 20, 0, AnyPropertyType,
+        *actual_type, *actual_format, *count, *remaining, *data);
+
+    if status != Success || actual_type == None || !data {
+        if data XFree(data);
+        return null, 0, 0, 0, false;
+    }
+    return data, actual_type, actual_format, count, true;
+}
+
+// Format-32 property data is returned as native longs; Xlib may sign-extend the high bit.
+// Mask back to the low 32 bits before converting to unsigned IDs/indices/Atoms.
+x_prop_u64 :: (v: s64) -> u64 {
+    return cast(u64) (v & 0xFFFFFFFF);
+}
+
+x_prop_u32 :: (v: s64) -> u32 {
+    return cast(u32) (v & 0xFFFFFFFF);
+}
+
+get_x_window_desktop :: (display: *Display, window: Window) -> u32, bool {
+    if !display || !window return 0, false;
+    atom := XInternAtom(display, "_NET_WM_DESKTOP", 0);
+    data, actual_type, format, count, ok := read_x_property(display, window, atom);
+    if !ok return 0, false;
+    defer XFree(data);
+    if actual_type != XA_CARDINAL || format != 32 || count < 1 return 0, false;
+    values := cast(*s64) data;
+    return x_prop_u32(values[0]), true;
+}
+
+set_window_desktop :: (win: *CWindow, desktop: u32) -> bool {
+    if !win.display || !win.window return false;
+    atom := XInternAtom(win.display, "_NET_WM_DESKTOP", 0);
+    value: s64 = cast(s64) cast(u32) desktop;
+    // Keep the property in sync immediately and ask the WM via the EWMH client message.
+    XChangeProperty(
+        win.display, win.window, atom, XA_CARDINAL, 32, PropModeReplace,
+        cast(*u8) *value, 1);
+    send_ewmh_client_message(win, atom, u32_as_s32(desktop), 1, 0, 0, 0);
+    return true;
+}
+
+raise_window :: (win: *CWindow) {
+    if !win.display || !win.window return;
+    XRaiseWindow(win.display, win.window);
+    win.stacking_dirty = true;
+    XFlush(win.display);
+}
+
+lower_window :: (win: *CWindow) {
+    if !win.display || !win.window return;
+    XLowerWindow(win.display, win.window);
+    win.stacking_dirty = true;
+    XFlush(win.display);
+}
+
+focus_window :: (win: *CWindow) {
+    if !win.display || !win.window return;
+    attr: XWindowAttributes;
+    if XGetWindowAttributes(win.display, win.window, *attr) != 0 && attr.map_state != IsViewable {
+        // XSetInputFocus on an unmapped window raises BadMatch (and Xlib's default handler
+        // exits). Remember the request and apply it when MapNotify arrives.
+        win.focus_pending = true;
+        return;
+    }
+    win.focus_pending = false;
+    XSetInputFocus(win.display, win.window, RevertToPointerRoot, CurrentTime);
+    XFlush(win.display);
+}
+
+// Current modifier/button mask for the window. XQueryPointer gives the live server state
+// (including modifier keys held before the window was focused); keys_down covers synthetic
+// events and is merged in.
+window_modifier_mask :: (win: *CWindow) -> u32 {
+    mask: u32 = 0;
+    if win && win.display && win.window {
+        root := ifx win.root != 0 then win.root else XRootWindow(win.display, XDefaultScreen(win.display));
+        rr, cr: Window;
+        rx, ry, wx, wy: s32;
+        pointer_mask: u32;
+        if XQueryPointer(win.display, root, *rr, *cr, *rx, *ry, *wx, *wy, *pointer_mask) != 0 {
+            mask |= pointer_mask;
+        }
+    }
+    if win {
+        if array_find(win.keys_down, XK_Shift_L) || array_find(win.keys_down, XK_Shift_R) mask |= ShiftMask;
+        if array_find(win.keys_down, XK_Control_L) || array_find(win.keys_down, XK_Control_R) mask |= ControlMask;
+        if array_find(win.keys_down, XK_Alt_L) || array_find(win.keys_down, XK_Alt_R) mask |= Mod1Mask;
+        if array_find(win.keys_down, XK_Super_L) || array_find(win.keys_down, XK_Super_R) ||
+           array_find(win.keys_down, XK_Meta_L) || array_find(win.keys_down, XK_Meta_R) mask |= Mod4Mask;
+    }
+    return mask;
+}
+
+modifier_mask_for_name :: (name: string) -> u32, bool {
+    lower := to_lower_copy(name,, temp);
+    if lower == {
+        case "shift"; return ShiftMask, true;
+        case "ctrl";      #through;
+        case "control";   return ControlMask, true;
+        case "alt";       #through;
+        case "mod1";      return Mod1Mask, true;
+        case "super";     #through;
+        case "meta";      #through;
+        case "win";       #through;
+        case "windows";   #through;
+        case "cmd";       #through;
+        case "command";   #through;
+        case "mod4";      return Mod4Mask, true;
+        case "altgr";     #through;
+        case "mod5";      return Mod5Mask, true;
+        case "caps";      #through;
+        case "capslock";  #through;
+        case "lock";      return LockMask, true;
+        case "num";       #through;
+        case "numlock";   #through;
+        case "mod2";      return Mod2Mask, true;
+        case "mod3";      return Mod3Mask, true;
+    }
+    return 0, false;
+}
+
+get_pointer_global_pos :: (display: *Display) -> s32, s32 {
+    if !display return 0, 0;
+    root := XRootWindow(display, XDefaultScreen(display));
+    root_return, child_return: Window;
+    root_x, root_y, win_x, win_y: s32;
+    mask: u32;
+    if XQueryPointer(display, root, *root_return, *child_return, *root_x, *root_y, *win_x, *win_y, *mask) == 0 {
+        return 0, 0;
+    }
+    return root_x, root_y;
 }
 
 set_window_title :: (win: *CWindow, title: string) {
@@ -579,20 +968,29 @@ monitor_events_init :: (display: *Display) {
     g_randr_event_base = event_base;
 }
 
-poll_events :: (windows: [] *CWindow) {
-    if windows.count == 0 || !x_global_display return;
-    display := x_global_display;
-    monitor_events_init(display);
-
-    for win: windows {
+// Clears the per-frame edge inputs after update()/render() consumed them. Held state
+// (keys_down, mouse_down) is kept.
+clear_frame_input_edges :: () {
+    for win: g_windows {
         if !win continue;
         win.mouse_pressed  = .[false, false, false];
         win.mouse_released = .[false, false, false];
         win.wheel_delta    = 0;
         array_reset_keeping_memory(*win.keys_pressed);
         array_reset_keeping_memory(*win.keys_released);
+        array_reset_keeping_memory(*win.keys_repeat);
         array_reset_keeping_memory(*win.text_input);
     }
+}
+
+poll_events :: (windows: [] *CWindow) {
+    if windows.count == 0 || !x_global_display return;
+    display := x_global_display;
+    monitor_events_init(display);
+
+    // Edge inputs (pressed/released/repeat/text) are accumulated across polls between
+    // update() calls and cleared by clear_frame_input_edges() once a frame consumed them.
+    // Otherwise an X event waking the loop before the next frame would be lost.
 
     event: XEvent;
     while XPending(display) > 0 {
@@ -612,9 +1010,14 @@ poll_events :: (windows: [] *CWindow) {
         // covered it, or after the server dropped them.
         if event.type == Expose || event.type == MotionNotify || event.type == KeyPress || event.type == KeyRelease
             || event.type == ButtonPress || event.type == ButtonRelease || event.type == FocusIn
-            || event.type == FocusOut || event.type == ConfigureNotify || event.type == MapNotify {
-            dirty_window := find_window_by_xid(windows, event.xany.window);
-            if dirty_window dirty_window.dirty = true;
+            || event.type == FocusOut || event.type == ConfigureNotify || event.type == MapNotify
+            || event.type == EnterNotify || event.type == LeaveNotify || event.type == PropertyNotify {
+            if event.type == PropertyNotify {
+                workspace_handle_property_notify(display, *event.xproperty);
+            } else {
+                dirty_window := find_window_by_xid(windows, event.xany.window);
+                if dirty_window dirty_window.dirty = true;
+            }
         }
 
         if event.type == {
@@ -634,7 +1037,15 @@ poll_events :: (windows: [] *CWindow) {
             }
             mark_all_stacking_dirty(windows);
 
-            case MapNotify; #through;
+            case MapNotify;
+            win := find_window_by_xid(windows, event.xany.window);
+            if win && win.focus_pending {
+                win.focus_pending = false;
+                XSetInputFocus(win.display, win.window, RevertToPointerRoot, CurrentTime);
+                XFlush(win.display);
+            }
+            mark_all_stacking_dirty(windows);
+
             case UnmapNotify; #through;
             case CirculateNotify; #through;
             case CreateNotify; #through;
@@ -653,6 +1064,7 @@ poll_events :: (windows: [] *CWindow) {
             if win {
                 win.focused = false;
                 array_reset_keeping_memory(*win.keys_down);
+                array_reset_keeping_memory(*win.keys_repeat);
                 // We may lose the matching release if focus changes mid-press (e.g. Alt-Tab).
                 win.mouse_down     = .[false, false, false];
                 win.mouse_pressed  = .[false, false, false];
@@ -661,9 +1073,25 @@ poll_events :: (windows: [] *CWindow) {
                 if win.xic XUnsetICFocus(win.xic);
             }
 
+            case EnterNotify;
+            win := find_window_by_xid(windows, event.xcrossing.window);
+            if win {
+                win.hovered  = true;
+                win.mouse_x  = event.xcrossing.x;
+                win.mouse_y  = event.xcrossing.y;
+            }
+
+            case LeaveNotify;
+            win := find_window_by_xid(windows, event.xcrossing.window);
+            if win win.hovered = false;
+
+            case PropertyNotify;
+            // Handled above before the per-window switch (root and foreign client properties).
+
             case ClientMessage;
             win := find_window_by_xid(windows, event.xany.window);
-            if win && cast(Atom) event.xclient.data.l[0] == win.close_atom {
+            if win && event.xclient.message_type == XInternAtom(win.display, "WM_PROTOCOLS", 0) &&
+               x_prop_u64(event.xclient.data.l[0]) == win.close_atom {
                 win.quit = true;
                 hide_window(win);
             }
@@ -677,6 +1105,10 @@ poll_events :: (windows: [] *CWindow) {
                 if !array_find(win.keys_down, sym) {
                     array_add(*win.keys_down, sym);
                     array_add(*win.keys_pressed, sym);
+                } else if !array_find(win.keys_repeat, sym) {
+                    // X11 auto-repeat sends KeyPress events while the key is held. Keep the
+                    // initial press in keys_pressed and expose repeats separately.
+                    array_add(*win.keys_repeat, sym);
                 }
             }
 
@@ -794,13 +1226,58 @@ end_drawing :: (win: *CWindow) {
 // Geometry / EWMH struts / stacking occlusion
 // ============================================================
 
-set_strut :: (win: *CWindow, edge: Strut_Edge, thickness: s64, start: s64 = 0, end: s64 = -1) {
+// Selects the monitor containing the window center (then the largest overlap, then primary).
+monitor_for_window :: (win: *CWindow) -> Monitor, bool {
+    monitors := get_monitors(temp);
+    if monitors.count == 0 return .{}, false;
+
+    cx := win.x + win.width / 2;
+    cy := win.y + win.height / 2;
+    for m: monitors {
+        if cx >= cast(s64) m.x && cx < cast(s64) m.x + cast(s64) m.w &&
+           cy >= cast(s64) m.y && cy < cast(s64) m.y + cast(s64) m.h return m, true;
+    }
+
+    best := monitors[0];
+    best_area: s64 = -1;
+    win_x2 := win.x + win.width;
+    win_y2 := win.y + win.height;
+    for m: monitors {
+        ix1 := max(win.x, cast(s64) m.x);
+        iy1 := max(win.y, cast(s64) m.y);
+        ix2 := min(win_x2, cast(s64) m.x + cast(s64) m.w);
+        iy2 := min(win_y2, cast(s64) m.y + cast(s64) m.h);
+        area: s64 = 0;
+        if ix2 > ix1 && iy2 > iy1 area = (ix2 - ix1) * (iy2 - iy1);
+        if area > best_area {
+            best_area = area;
+            best = m;
+        }
+    }
+    return best, true;
+}
+
+// start < 0 means "monitor edge", stop < 0 means "monitor far edge" (the per-monitor default).
+set_strut :: (win: *CWindow, edge: Strut_Edge, thickness: s64, start: s64 = -1, end: s64 = -1) {
     if !win.display || !win.window return;
 
-    screen := XDefaultScreen(win.display);
+    horizontal := edge == .TOP || edge == .BOTTOM;
+    span_start := start;
     span_end := end;
+
+    if span_start < 0 || span_end < 0 {
+        mon, has_mon := monitor_for_window(win);
+        if has_mon {
+            mon_start: s64 = ifx horizontal then mon.x else mon.y;
+            mon_size:  s64 = ifx horizontal then mon.w else mon.h;
+            if span_start < 0 span_start = mon_start;
+            if span_end < 0 span_end = mon_start + mon_size - 1;
+        }
+    }
+    if span_start < 0 span_start = 0;
     if span_end < 0 {
-        if edge == .TOP || edge == .BOTTOM {
+        screen := XDefaultScreen(win.display);
+        if horizontal {
             span_end = XDisplayWidth(win.display, screen) - 1;
         } else {
             span_end = XDisplayHeight(win.display, screen) - 1;
@@ -817,7 +1294,7 @@ set_strut :: (win: *CWindow, edge: Strut_Edge, thickness: s64, start: s64 = 0, e
     legacy:  [4]  u64;
 
     t := cast(u64) thickness;
-    s := cast(u64) start;
+    s := cast(u64) span_start;
     e := cast(u64) span_end;
 
     if edge == {
