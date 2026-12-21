@@ -92,6 +92,25 @@ script_report_error :: (script: *Script, where: string, err: string) {
     log_error("Lua error in %: %\n", where, err);
 }
 
+// The directory of the script. Relative paths for shaders, fonts, images and `require` are
+// looked for here first, so it does not matter where the engine was started from.
+g_script_dir: string;
+
+resolve_path :: (path: string) -> string {
+    if !path.count || path[0] == #char "/" || !g_script_dir.count return path;
+    candidate := tprint("%/%", g_script_dir, path);
+    if file_exists(candidate) return candidate;
+    return path;
+}
+
+// Lets `require("x")` find x.lua next to the script, and in its lib/ directory.
+set_package_path :: (L: *Lua.lua_State) {
+    if !g_script_dir.count return;
+    code := tprint("package.path = '%1/?.lua;%1/?/init.lua;%1/lib/?.lua;' .. package.path", g_script_dir);
+    ok, err := Lua.do_string(L, code, "@package_path");
+    if !ok log_error("package.path: %\n", err);
+}
+
 script_load :: (L: *Lua.lua_State, script: *Script) -> bool {
     for *r: g_required_files r.seen = false;
 
@@ -180,8 +199,20 @@ main :: () {
         return;
     }
 
+    // The script directory is used to resolve relative shader/font/image/require paths, so it
+    // does not matter where the engine was started from (.xinitrc, a launcher, a terminal).
     script: Script;
     script.path = args[1];
+    {
+        slash := find_index_from_right(script.path, #char "/");
+        directory := ifx slash > 0 then slice(script.path, 0, slash) else ifx slash == 0 then "/" else ".";
+        real := realpath(temp_c_string(directory), null);
+        if real {
+            g_script_dir = copy_string(to_string(real));
+        } else {
+            g_script_dir = copy_string(directory);
+        }
+    }
     script.modtime, _ = file_modtime(script.path);
 
     L := Lua.luaL_newstate();
@@ -197,6 +228,7 @@ main :: () {
     loop_bindings_register(L);
     jobs_bindings_register(L);
     text_edit_register(L);
+    set_package_path(L);
     install_require_wrapper(L);
     watch_init();
 
@@ -308,6 +340,7 @@ Lua :: #import "luajit";
 #load "window_bindings.jai";
 #load "graphics_bindings.jai";
 #load "font.jai";
+#load "image.jai";
 #load "loop.jai";
 #load "jobs.jai";
 #load "text_edit.jai";

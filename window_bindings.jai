@@ -160,6 +160,17 @@ push_window_object :: (L: *Lua.lua_State, id: s64) {
 // Parsers
 // ============================================================
 
+parse_coord_system :: (name: string) -> Coord_System, bool {
+    if name == "pixels" return .PIXELS, true;
+    if name == "normalized" return .NORMALIZED, true;
+    return .PIXELS, false;
+}
+
+coord_system_name :: (coords: Coord_System) -> string {
+    if coords == .NORMALIZED return "normalized";
+    return "pixels";
+}
+
 parse_ewmh_type :: (name: string) -> EWMH_Window_Type, bool {
     if name == {
         case "desktop";       return .DESKTOP, true;
@@ -435,11 +446,22 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
     title := "window";
     msaa: s32 = 0;
     override_redirect := false;
+    resizable := true;
+    coords := Coord_System.PIXELS;
 
     if has_opts {
         title             = opt_table_string(L, opts_idx, "title", "window");
         msaa              = cast(s32) opt_table_int(L, opts_idx, "msaa", 0);
         override_redirect = opt_table_bool(L, opts_idx, "override_redirect", false);
+        resizable         = opt_table_bool(L, opts_idx, "resizable", true);
+
+        coords_name := opt_table_string(L, opts_idx, "coords", "pixels");
+        parsed_coords, coords_ok := parse_coord_system(coords_name);
+        if !coords_ok {
+            log_error("window.create: unknown coords '%' (expected 'pixels' or 'normalized')\n", coords_name);
+            return 0;
+        }
+        coords = parsed_coords;
 
         push_table_field(L, opts_idx, "fps");
         if Lua.lua_isnumber(L, -1) {
@@ -456,6 +478,8 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
 
     win := New(CWindow);
     win.* = raw_win;
+    win.resizable = resizable;
+    win.coords = coords;
 
     slot := -1;
     for g_windows if !it { slot = it_index; break; }
@@ -545,14 +569,16 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
         if !accept_input set_window_input_enabled(win, false);
     }
 
-    // Map only after WM_CLASS, _NET_WM_WINDOW_TYPE, strut and input shape are set
+    if !resizable set_window_resizable(win, false);
+
+    // Map only after WM_CLASS, _NET_WM_WINDOW_TYPE, size hints, strut and input shape are set
     // so the WM sees them at map time.
     show_window(win);
 
     return id;
 }
 
-// window.create({ x?, y?, w?, h?, title?, msaa?, fps?, override_redirect?, ewmh_type?, wm_class?, strut?, monitor?, fullscreen?, input?, click_through? }) -> win | nil
+// window.create({ x?, y?, w?, h?, title?, msaa?, fps?, override_redirect?, ewmh_type?, wm_class?, strut?, monitor?, fullscreen?, input?, click_through?, resizable?, coords? }) -> win | nil
 lua_window_create :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         has_opts := Lua.lua_type(L, 1) == LUA_T_TABLE;
@@ -797,6 +823,7 @@ lua_win_begin_drawing :: (L: *Lua.lua_State) -> s32 #c_call {
             g := cast(float) Lua.luaL_optnumber(L, 3, 0.0);
             b := cast(float) Lua.luaL_optnumber(L, 4, 0.0);
             a := cast(float) Lua.luaL_optnumber(L, 5, 0.0);
+            set_window_background_color(win, r, g, b, a);
             Simp.clear_render_target(r, g, b, a);
         }
     }
@@ -820,6 +847,7 @@ lua_win_clear :: (L: *Lua.lua_State) -> s32 #c_call {
         g := cast(float) Lua.luaL_optnumber(L, 3, 0.0);
         b := cast(float) Lua.luaL_optnumber(L, 4, 0.0);
         a := cast(float) Lua.luaL_optnumber(L, 5, 0.0);
+        set_window_background_color(win, r, g, b, a);
         Simp.clear_render_target(r, g, b, a);
     }
     return 0;
@@ -900,6 +928,51 @@ lua_win_get_size :: (L: *Lua.lua_State) -> s32 #c_call {
         }
     }
     return 2;
+}
+
+// win:set_coords("pixels" | "normalized")
+lua_win_set_coords :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        win, _ := lua_get_window_arg(L, 1);
+        if !win return 0;
+        name := Lua.check_string(L, 2);
+        coords, ok := parse_coord_system(name);
+        if !ok {
+            log_error("win:set_coords: unknown coords '%' (expected 'pixels' or 'normalized')\n", name);
+            return 0;
+        }
+        win.coords = coords;
+    }
+    return 0;
+}
+
+// win:get_coords() -> "pixels" | "normalized"
+lua_win_get_coords :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        win, _ := lua_get_window_arg(L, 1);
+        name := ifx win then coord_system_name(win.coords) else "pixels";
+        Lua.lua_pushlstring(L, name.data, cast(u64) name.count);
+    }
+    return 1;
+}
+
+// win:set_resizable(bool)
+lua_win_set_resizable :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        win, _ := lua_get_window_arg(L, 1);
+        Lua.luaL_checktype(L, 2, LUA_T_BOOLEAN);
+        if win set_window_resizable(win, Lua.to_bool(L, 2));
+    }
+    return 0;
+}
+
+// win:is_resizable() -> bool
+lua_win_is_resizable :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        win, _ := lua_get_window_arg(L, 1);
+        Lua.push_bool(L, win != null && win.resizable);
+    }
+    return 1;
 }
 
 // win:set_title(title)
@@ -1025,6 +1098,17 @@ push_mouse_pos :: (L: *Lua.lua_State, win: *CWindow) -> s32 {
     return 2;
 }
 
+push_mouse_pos_norm :: (L: *Lua.lua_State, win: *CWindow) -> s32 {
+    if win && win.width > 0 && win.height > 0 {
+        Lua.lua_pushnumber(L, cast(float64) win.mouse_x / cast(float64) win.width);
+        Lua.lua_pushnumber(L, cast(float64) win.mouse_y / cast(float64) win.height);
+    } else {
+        Lua.lua_pushnumber(L, 0.0);
+        Lua.lua_pushnumber(L, 0.0);
+    }
+    return 2;
+}
+
 push_mouse_flag :: (L: *Lua.lua_State, win: *CWindow, arg_idx: s32, kind: enum { DOWN; PRESSED; RELEASED; }) -> s32 {
     btn, ok := parse_mouse_button(Lua.opt_string(L, arg_idx, "left"));
     val := false;
@@ -1064,6 +1148,7 @@ push_text_input :: (L: *Lua.lua_State, win: *CWindow) -> s32 {
 
 // Per-window input methods
 lua_win_get_mouse_pos     :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_mouse_pos(L, win); } }
+lua_win_get_mouse_pos_norm :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_mouse_pos_norm(L, win); } }
 lua_win_is_mouse_down     :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_mouse_flag(L, win, 2, .DOWN); } }
 lua_win_is_mouse_pressed  :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_mouse_flag(L, win, 2, .PRESSED); } }
 lua_win_is_mouse_released :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_mouse_flag(L, win, 2, .RELEASED); } }
@@ -1132,6 +1217,10 @@ register_window_metatable :: (L: *Lua.lua_State) {
         .{ "get_time",            lua_win_get_time },
         .{ "set_size",            lua_win_set_size },
         .{ "get_size",            lua_win_get_size },
+        .{ "set_coords",          lua_win_set_coords },
+        .{ "get_coords",          lua_win_get_coords },
+        .{ "set_resizable",       lua_win_set_resizable },
+        .{ "is_resizable",        lua_win_is_resizable },
         .{ "set_title",           lua_win_set_title },
         .{ "set_ewmh_type",       lua_win_set_ewmh_type },
         .{ "set_wm_class",        lua_win_set_wm_class },
@@ -1142,6 +1231,7 @@ register_window_metatable :: (L: *Lua.lua_State) {
         .{ "is_covered",          lua_win_is_covered },
         .{ "get_occluding_rects", lua_win_get_occluding_rects },
         .{ "get_mouse_pos",       lua_win_get_mouse_pos },
+        .{ "get_mouse_pos_norm",  lua_win_get_mouse_pos_norm },
         .{ "is_mouse_down",       lua_win_is_mouse_down },
         .{ "is_mouse_pressed",    lua_win_is_mouse_pressed },
         .{ "is_mouse_released",   lua_win_is_mouse_released },

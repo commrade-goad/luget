@@ -7,6 +7,11 @@ Monitor :: struct {
     name:       string;
 }
 
+Coord_System :: enum {
+    PIXELS;
+    NORMALIZED; // 0..1 across the window; evaluated against the live size
+}
+
 CWindow :: struct {
     display:    *Display;
     window:     Window;
@@ -23,6 +28,9 @@ CWindow :: struct {
     focused:    bool;
     quit:       bool;
     accepts_input: bool;
+    resizable:  bool;
+    coords:     Coord_System;
+    background_pixel: u32; // last clear color, painted into newly exposed resize areas
 
     mouse_x:        s32;
     mouse_y:        s32;
@@ -317,11 +325,12 @@ create_cwindow :: (
     native.colormap         = colormap;
     native.border_pixel     = 0; // Required for 32-bit child of a 24-bit root
     native.background_pixel = 0; // Transparent ARGB background
+    native.bit_gravity      = NorthWestGravity; // Keep old pixels at top-left while resizing
     native.event_mask       = KeyPressMask | KeyReleaseMask | ButtonPressMask |
                               ButtonReleaseMask | PointerMotionMask |
                               StructureNotifyMask | FocusChangeMask | ExposureMask;
 
-    valuemask: u64 = CWColormap | CWBorderPixel | CWBackPixel | CWEventMask;
+    valuemask: u64 = CWColormap | CWBorderPixel | CWBackPixel | CWBitGravity | CWEventMask;
     if override_redirect {
         native.override_redirect = 1;
         valuemask |= CWOverrideRedirect;
@@ -371,6 +380,8 @@ create_cwindow :: (
     win.width      = width;
     win.height     = height;
     win.accepts_input = true;
+    win.resizable  = true;
+    win.coords     = .PIXELS;
 
     // Subscribe to root events once/idempotently so stacking updates fire for every window
     root_attr: XWindowAttributes;
@@ -759,6 +770,21 @@ begin_drawing :: (win: *CWindow) {
     Simp.set_render_target(win.window, .LEFT_HANDED);
 }
 
+// Keep the X window background equal to the last clear color. The server fills newly exposed
+// areas during a resize with this pixel before the next GL frame, avoiding transparent flashes.
+set_window_background_color :: (win: *CWindow, r, g, b, a: float) {
+    if !win.display || !win.window return;
+    ri := clamp(cast(s32) (r * 255.0 + 0.5), 0, 255);
+    gi := clamp(cast(s32) (g * 255.0 + 0.5), 0, 255);
+    bi := clamp(cast(s32) (b * 255.0 + 0.5), 0, 255);
+    ai := clamp(cast(s32) (a * 255.0 + 0.5), 0, 255);
+    pixel := ((cast(s64) ai) << 24) | ((cast(s64) ri) << 16) | ((cast(s64) gi) << 8) | (cast(s64) bi);
+    if cast(u64) pixel == cast(u64) win.background_pixel return;
+    win.background_pixel = cast(u32) pixel;
+    XSetWindowBackground(win.display, win.window, cast(u64) pixel);
+    XFlush(win.display);
+}
+
 end_drawing :: (win: *CWindow) {
     Simp.immediate_flush();
     Simp.swap_buffers(win.window);
@@ -848,12 +874,35 @@ get_window_pos :: (win: *CWindow) -> s32, s32 {
     return rx, ry;
 }
 
+// Allows or prevents user/WM resizing with WM_NORMAL_HINTS. Not resizable pins min and max
+// to the window's current size; resizable removes the constraint.
+set_window_resizable :: (win: *CWindow, resizable: bool) {
+    if !win.display || !win.window return;
+    win.resizable = resizable;
+
+    if resizable {
+        XDeleteProperty(win.display, win.window, XInternAtom(win.display, "WM_NORMAL_HINTS", False));
+    } else {
+        hints: XSizeHints;
+        hints.flags      = PMinSize | PMaxSize;
+        hints.min_width  = cast(s32) win.width;
+        hints.min_height = cast(s32) win.height;
+        hints.max_width  = cast(s32) win.width;
+        hints.max_height = cast(s32) win.height;
+        XSetWMNormalHints(win.display, win.window, *hints);
+    }
+    XFlush(win.display);
+}
+
 set_window_size :: (win: *CWindow, width: s64, height: s64) {
     if !win.display || !win.window return;
     if width <= 0 || height <= 0 return;
 
     win.width  = width;
     win.height = height;
+
+    // Keep the min/max hints in sync with a fixed-size window explicitly resized by the script.
+    if !win.resizable set_window_resizable(win, false);
 
     XResizeWindow(win.display, win.window, cast(u32) width, cast(u32) height);
     XFlush(win.display);

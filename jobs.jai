@@ -5,10 +5,12 @@
 //   local id = proc.exec("sleep 100", { timeout = 0 })   -- timeout 0: no limit
 //   proc.cancel(id)                                       -- kills it; its callback does not run
 //   proc.pending()                                        -- running + waiting
+//   local pid = proc.spawn("mpv ~/video.mkv")              -- detached: no callback, outlives us
 //
 // A string goes to `/bin/sh -c`; a table of strings starts that program directly, no shell.
-// Options: timeout (seconds, default 10), queue (jobs with the same name run one after another, in
-// order), max_output (bytes of stdout and of stderr kept, default 1 MiB), cwd is not supported.
+// Options: timeout (seconds, default 10), cwd (working directory for the command), queue (jobs with
+// the same name run one after another, in order), max_output (bytes of stdout and of stderr kept,
+// default 1 MiB).
 // At most 8 commands run at once; the others wait their turn in the queue.
 // The callback gets stdout, the exit code, a reason ("timeout", "signal", "failed" or nil) and
 // stderr. It runs on the script's thread between frames and asks for a redraw.
@@ -23,6 +25,7 @@ Job :: struct {
     ref:      s32 = LUA_NOREF_JOB;
     args:     [] string;      // owned
     queue:    string;         // owned, "" = none
+    cwd:      string;         // owned, "" = inherit
     timeout:  float64;
     max_output: int;
     deadline: float64;
@@ -39,12 +42,22 @@ LUA_NOREF_JOB :: -2;
 g_jobs:        [..] *Job;
 g_job_counter: s64;
 
+// A process started with proc.spawn: detached, no output capture, no callback. It is only kept
+// around so the loop can reap it when it exits.
+Spawn :: struct {
+    process: Process; // must not move, hence heap allocated
+    pid:     s64;
+}
+
+g_spawns: [..] *Spawn;
+
 job_destroy :: (job: *Job) {
     if job.L && job.ref != LUA_NOREF_JOB Lua.luaL_unref(job.L, LUA_REGISTRYINDEX, job.ref);
     if job.started deinit(*job.process);
     for job.args free(it);
     array_free(job.args);
     free(job.queue);
+    free(job.cwd);
     array_free(job.output);
     array_free(job.errout);
     free(job);
@@ -64,7 +77,7 @@ job_may_start :: (job: *Job, running: int) -> bool {
 job_start :: (job: *Job) {
     job.running = true;
     job.deadline = ifx job.timeout > 0 then seconds_since_init() + job.timeout else 1.0e18;
-    job.started = create_process(*job.process, ..job.args, capture_and_return_output = true);
+    job.started = create_process(*job.process, ..job.args, working_directory = job.cwd, capture_and_return_output = true);
 }
 
 // Reads what is waiting. True once the child has exited and its output is read. The exit is
@@ -121,9 +134,21 @@ jobs_collect_fds :: (fds: *[..] pollfd) {
     }
 }
 
+// Reaps detached children that have exited. Their exit does not need a redraw.
+spawn_pump :: () {
+    for < g_spawns {
+        ok, result := get_process_result(*it.process, 0);
+        if !ok || (result.type != .EXITED && result.type != .SIGNALED) continue;
+        deinit(*it.process);
+        free(it);
+        remove it;
+    }
+}
+
 // Starts what may start, enforces timeouts, reads output and delivers results. True if a callback ran.
 jobs_pump :: (now: float64) -> bool {
     changed := false;
+    spawn_pump();
 
     running := 0;
     for g_jobs if it.running running += 1;
@@ -163,6 +188,8 @@ jobs_next_wake :: () -> float64 {
         if it.process.output.eof && it.process.error.eof w = min(w, now + JOB_POLL);
         if wake < 0 || w < wake wake = w;
     }
+    // Spawned children are reaped on the next wake-up; they are detached and do not wake the
+    // loop just for their exit (an idle script stays idle while they run).
     return wake;
 }
 
@@ -172,23 +199,42 @@ jobs_shutdown :: () {
         job_destroy(it);
     }
     array_reset(*g_jobs);
+    // Detached children outlive us; only release the ones that already finished. The rest are
+    // released by the OS when this process exits (deinit would wait for them).
+    for g_spawns {
+        ok, result := get_process_result(*it.process, 0);
+        if ok && (result.type == .EXITED || result.type == .SIGNALED) deinit(*it.process);
+        free(it);
+    }
+    array_reset(*g_spawns);
+}
+
+// A string is run by `/bin/sh -c`; a table of strings is one program and its arguments.
+proc_args_from_lua :: (L: *Lua.lua_State, idx: s32) -> [..] string {
+    args: [..] string;
+    if Lua.lua_type(L, idx) == LUA_T_TABLE {
+        for 1..cast(s64) Lua.lua_objlen(L, idx) {
+            Lua.lua_rawgeti(L, idx, cast(s32) it);
+            array_add(*args, copy_string(Lua.to_string(L, -1)));
+            Lua.lua_pop(L, 1);
+        }
+    } else {
+        array_add(*args, copy_string("/bin/sh"));
+        array_add(*args, copy_string("-c"));
+        array_add(*args, copy_string(Lua.check_string(L, idx)));
+    }
+    return args;
+}
+
+proc_args_free :: (args: [..] string) {
+    for args free(it);
+    array_free(args);
 }
 
 // proc.exec(command, [options], callback) -> id
 lua_proc_exec :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
-        args: [..] string;
-        if Lua.lua_type(L, 1) == LUA_T_TABLE {
-            for 1..cast(s64) Lua.lua_objlen(L, 1) {
-                Lua.lua_rawgeti(L, 1, cast(s32) it);
-                array_add(*args, copy_string(Lua.to_string(L, -1)));
-                Lua.lua_pop(L, 1);
-            }
-        } else {
-            array_add(*args, copy_string("/bin/sh"));
-            array_add(*args, copy_string("-c"));
-            array_add(*args, copy_string(Lua.check_string(L, 1)));
-        }
+        args := proc_args_from_lua(L, 1);
 
         // (command, callback) or (command, options, callback)
         callback_at: s32 = 2;
@@ -208,6 +254,7 @@ lua_proc_exec :: (L: *Lua.lua_State) -> s32 #c_call {
             Lua.lua_pop(L, 1);
             job.max_output = cast(int) opt_table_int(L, options_at, "max_output", DEFAULT_MAX_OUTPUT);
             job.queue = copy_string(opt_table_string(L, options_at, "queue", ""));
+            job.cwd = copy_string(opt_table_string(L, options_at, "cwd", ""));
         }
         if Lua.lua_isfunction(L, callback_at) {
             Lua.lua_pushvalue(L, callback_at);
@@ -215,6 +262,34 @@ lua_proc_exec :: (L: *Lua.lua_State) -> s32 #c_call {
         }
         array_add(*g_jobs, job);
         Lua.lua_pushnumber(L, cast(float64) job.id);
+    }
+    return 1;
+}
+
+// proc.spawn(command, [options]) -> pid (0 if it could not start)
+// Starts a detached process: no output capture and no callback. It keeps running if this program exits.
+lua_proc_spawn :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        args := proc_args_from_lua(L, 1);
+        cwd := "";
+        if Lua.lua_type(L, 2) == LUA_T_TABLE {
+            cwd = opt_table_string(L, 2, "cwd", "");
+        }
+
+        spawn := New(Spawn);
+        ok := create_process(*spawn.process, ..args, working_directory = cwd, capture_and_return_output = false, kill_process_if_parent_exits = false);
+        proc_args_free(args);
+        if !ok {
+            free(spawn);
+            Lua.lua_pushnumber(L, 0);
+            return 1;
+        }
+
+        // The child gets end of file on stdin instead of a pipe nobody will write to.
+        deinit(*spawn.process.input);
+        spawn.pid = cast(s64) spawn.process.pid;
+        array_add(*g_spawns, spawn);
+        Lua.lua_pushnumber(L, cast(float64) spawn.pid);
     }
     return 1;
 }
@@ -245,6 +320,7 @@ lua_proc_pending :: (L: *Lua.lua_State) -> s32 #c_call {
 jobs_bindings_register :: (L: *Lua.lua_State) {
     register_module(L, "proc", .[
         .{ "exec",    lua_proc_exec },
+        .{ "spawn",   lua_proc_spawn },
         .{ "cancel",  lua_proc_cancel },
         .{ "pending", lua_proc_pending },
     ]);

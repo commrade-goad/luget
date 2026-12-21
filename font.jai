@@ -72,7 +72,10 @@ find_font_file :: (pattern: string) -> string {
 }
 
 font_file_for :: (name: string, bold: bool, italic: bool) -> string {
-    if find_index_from_left(name, #char "/") >= 0 return name; // a file: its style is what it is
+    // A file (a path, or a name ending in .ttf/.otf/...): its style is what it is.
+    lower := to_lower_copy(name,, temp);
+    if find_index_from_left(name, #char "/") >= 0 || ends_with(lower, ".ttf") || ends_with(lower, ".otf")
+        || ends_with(lower, ".ttc") || ends_with(lower, ".pfb") return resolve_path(name);
     family := ifx name.count then name else "sans";
     return find_font_file(tprint("%%%", family, ifx bold then ":bold" else "", ifx italic then ":italic" else ""));
 }
@@ -448,14 +451,26 @@ lua_font_metrics :: (L: *Lua.lua_State) -> s32 #c_call {
     return 3;
 }
 
-// Shared by draw.text and draw.text_wrapped. `box` is the width to wrap to (0 = never).
-draw_text_common :: (L: *Lua.lua_State, box: s64, color_at: s32) -> s32 {
+// Shared by draw.text and draw.text_wrapped. `box_f` is the width to wrap to (0 = never).
+// In normalized window mode x, y, box and the returned w/h are 0..1; font pixel sizes stay as loaded.
+draw_text_common :: (L: *Lua.lua_State, box_at: s32, color_at: s32) -> s32 {
     entry := font_entry(L, 1);
     if !entry return 0;
     font := entry.font;
     text := Lua.check_string(L, 2);
-    x := cast(s64) Lua.luaL_checknumber(L, 3);
-    y := cast(s64) Lua.luaL_checknumber(L, 4);
+    x_f := cast(float) Lua.luaL_checknumber(L, 3);
+    y_f := cast(float) Lua.luaL_checknumber(L, 4);
+    box_f: float = 0.0;
+    if box_at > 0 box_f = cast(float) Lua.luaL_checknumber(L, box_at);
+
+    nw, nh, normalized := draw_normalized_size();
+    if normalized {
+        x_f *= nw; y_f *= nh;
+        if box_f > 0.0 box_f *= nw;
+    }
+    x := cast(s64) x_f;
+    y := cast(s64) y_f;
+    box := cast(s64) box_f;
     color, next := text_color(L, color_at);
 
     align := "left";
@@ -495,8 +510,14 @@ draw_text_common :: (L: *Lua.lua_State, box: s64, color_at: s32) -> s32 {
             Simp.immediate_flush();
         }
     }
-    Lua.lua_pushnumber(L, cast(float64) widest);
-    Lua.lua_pushnumber(L, cast(float64) (lines.count * line_height));
+    ret_w := cast(float) widest;
+    ret_h := cast(float) (lines.count * line_height);
+    if normalized {
+        ret_w /= nw;
+        ret_h /= nh;
+    }
+    Lua.lua_pushnumber(L, cast(float64) ret_w);
+    Lua.lua_pushnumber(L, cast(float64) ret_h);
     return 2;
 }
 
@@ -512,7 +533,7 @@ lua_draw_text :: (L: *Lua.lua_State) -> s32 #c_call {
 // `align` is relative to [x, x + max_w].
 lua_draw_text_wrapped :: (L: *Lua.lua_State) -> s32 #c_call {
     result: s32;
-    push_context { result = draw_text_common(L, cast(s64) Lua.luaL_checknumber(L, 5), 6); }
+    push_context { result = draw_text_common(L, 5, 6); }
     return result;
 }
 
