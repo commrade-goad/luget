@@ -1,18 +1,6 @@
-// Lua libraries compiled into the executable.
-//
-// Every .lua file in example/lib is read at compile time (#run) and stored in the binary, so a
-// script can `require("dbus")`, `require("pam")`, ... without shipping those files next to it.
-//
-// Lookup order of require(name): package.preload (surface), then files next to the script
-// (<script dir>/?.lua, /lib/?.lua), then package.path, and only then the embedded libraries. A file
-// of the same name next to the script therefore overrides the embedded one.
-//
-// Embedded libraries are loaded once per process and never hot reloaded: they have no file to watch
-// and keep their state (dbus connections, watchers, ffi declarations) across reloads of the script.
-
 Embedded_Lib :: struct {
-    name:   string; // "dbus"
-    source: string; // the file's text
+    name:   string;
+    source: string;
 }
 
 EMBEDDED_LIBS_DIR :: "battery"; // relative to this file
@@ -37,7 +25,6 @@ collect_embedded_libs :: () -> [] Embedded_Lib {
         array_add(*libs, lib);
     }
 
-    // file_list order depends on the file system; keep the build reproducible.
     for i: 1..libs.count - 1 {
         j := i;
         while j > 0 && embedded_name_less(libs[j].name, libs[j - 1].name) {
@@ -68,7 +55,6 @@ lua_builtin_searcher :: (L: *Lua.lua_State) -> s32 #c_call {
         for lib: EMBEDDED_LIBS {
             if lib.name != name continue;
             chunk_name := tprint("@builtin/%.lua", name);
-            // Leaves the loader function on the stack, or the error message if it does not compile.
             Lua.luaL_loadbuffer(L, lib.source.data, cast(u64) lib.source.count, temp_c_string(chunk_name));
             return 1;
         }

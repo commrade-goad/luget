@@ -1,9 +1,6 @@
-// Script errors on screen. The text of the last error is drawn as a red banner over every window
-// (and in a small window of its own when the script failed before it opened any), until a reload works.
-
 g_error_text:      string;
 g_error_window_id: s64;
-g_call_failed:     bool;   // a script_call hit an error since this was last cleared
+g_call_failed:     bool;
 
 ERROR_TEXT_MAX :: 1500;
 
@@ -25,7 +22,6 @@ error_clear :: () {
     }
 }
 
-// Draws the banner on the window that is the current render target. `full`: cover all of it.
 draw_error_banner :: (win: *CWindow, full: bool) {
     if !g_error_text.count return;
     file := find_font_file("mono");
@@ -57,7 +53,6 @@ draw_error_banner :: (win: *CWindow, full: bool) {
     Simp.immediate_flush();
 }
 
-// After a failed render(): every window gets finished, so the banner shows and nothing stays half drawn.
 error_finish_frame :: () {
     graphics_end_frame();
     wins: [..] *CWindow;
@@ -80,7 +75,7 @@ error_window_create :: (L: *Lua.lua_State) {
     id := create_window_in_rect(L, 0, false, 100, 100, 720, 240);
     if !id return;
     g_error_window_id = id;
-    set_window_title(window_get(id), "animation-engine error");
+    set_window_title(window_get(id), "luget error");
     g_redraw = true;
 }
 

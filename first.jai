@@ -3,7 +3,7 @@
 #import "String";
 #import "Process";
 
-OUTPUT_NAME :: "antest";
+OUTPUT_NAME :: "luget";
 
 operator == :: (a: string, b: string) -> bool {
     return equal(a, b);
@@ -39,7 +39,6 @@ operator == :: (a: string, b: string) -> bool {
     }
     set_build_options(target_options, w);
 
-    // TODO Refactor to use for loops or something idk... for now its good enought
     add_build_file("main.jai", w);
     set_build_options_dc(.{ do_output = false });
 
