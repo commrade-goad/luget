@@ -53,7 +53,7 @@
 
 ### ;;WORK;; REST
 
-* Lua API docs (what function exist what they do what they accept what they out, etc)
+* [x] Lua API docs (what function exist what they do what they accept what they out, etc)
 * IPC so we can tell the lua script from outside to do X action
 * Worker threads later, when something needs them.
 * decide if PAM will use fork or threading if threading is added.
