@@ -1,216 +1,3 @@
-// draw.*, shader.*, buffer.*, and built-in require("surface") for Lua, built on Simp's immediate mode.
-//
-// Conventions (so Simp's own batching keeps working):
-//  - Everything renders in .LEFT_HANDED coordinates (origin top-left, y down), like the windows.
-//  - Handles given to Lua are plain integers. Buffers and shaders live in Jai, so a Lua hot reload
-//    (same lua_State, globals kept) never leaks or invalidates GPU objects.
-//  - Buffers hold premultiplied-alpha pixels (what alpha blending into a cleared RGBA8 target
-//    produces). buffer.draw un-premultiplies while compositing, so translucent content looks right.
-
-// ============================================================
-// Embedded built-in Lua module: require("surface")
-// ============================================================
-
-BUILTIN_SURFACE_LUA :: #string LUA
-local Surface = {}
-Surface.__index = Surface
-
-function Surface.new(opts)
-    local self = setmetatable({}, Surface)
-    self.w = opts.w
-    self.h = opts.h
-    self.buf = buffer.create(self.w, self.h)
-    self.shader = opts.shader and shader.load(opts.shader) or nil
-    self.uniforms = {}
-    return self
-end
-
-function Surface:resize(w, h)
-    if self.w == w and self.h == h then return end
-    self.w = w
-    self.h = h
-    buffer.resize(self.buf, w, h)
-end
-
--- Store uniform values; flushed right before drawing.
--- The final argument may be a kind string: "int", "float", "vec2", "vec3", "vec4", "texture".
--- e.g. card:set("u_count", 3, "int") or card:set("u_tex", other_surface, "texture")
-function Surface:set(name, ...)
-    local args = { ... }
-    if type(args[#args]) == "string" then
-        args.__kind = table.remove(args)
-    end
-    self.uniforms[name] = args
-    return self
-end
-
-function Surface:set_int(name, v)
-    self.uniforms[name] = { v, __kind = "int" }
-    return self
-end
-
-function Surface:set_float(name, v)
-    self.uniforms[name] = { v, __kind = "float" }
-    return self
-end
-
-function Surface:set_vec2(name, x, y)
-    self.uniforms[name] = { x, y, __kind = "vec2" }
-    return self
-end
-
-function Surface:set_vec3(name, x, y, z)
-    self.uniforms[name] = { x, y, z, __kind = "vec3" }
-    return self
-end
-
-function Surface:set_vec4(name, x, y, z, w)
-    self.uniforms[name] = { x, y, z, w, __kind = "vec4" }
-    return self
-end
-
--- Accepts a Surface, a raw buffer handle, or { buf = handle }.
-function Surface:set_texture(name, buf, slot)
-    self.uniforms[name] = { buf, slot, __kind = "texture" }
-    return self
-end
-
-function Surface:begin_draw(r, g, b, a)
-    buffer.begin(self.buf, r or 0, g or 0, b or 0, a or 0)
-end
-
-function Surface:end_draw()
-    buffer.finish()
-end
-
-local function texture_handle(v)
-    if type(v) == "table" then return v.buf end
-    if type(v) == "number" then return v end
-    return nil
-end
-
-local function apply_uniforms(sh, uniforms)
-    local used_slots = {}
-    local auto_textures = {}
-
-    for name, args in pairs(uniforms) do
-        local kind = args.__kind
-        local n = #args
-        local v1 = args[1]
-
-        if kind == "texture" then
-            local handle = texture_handle(v1)
-            if handle then
-                if args[2] ~= nil then
-                    shader.set_texture(sh, name, handle, args[2])
-                    used_slots[args[2]] = true
-                else
-                    auto_textures[#auto_textures + 1] = { name, handle }
-                end
-            end
-        elseif kind == nil and n == 1 and type(v1) == "table" and v1.buf then
-            auto_textures[#auto_textures + 1] = { name, v1.buf }
-        elseif kind == "int" then
-            local value = v1
-            if type(value) == "boolean" then value = value and 1 or 0 end
-            shader.set_int(sh, name, value)
-        elseif kind == "float" then
-            shader.set_float(sh, name, v1)
-        elseif kind == "vec2" then
-            shader.set_vec2(sh, name, args[1], args[2])
-        elseif kind == "vec3" then
-            shader.set_vec3(sh, name, args[1], args[2], args[3])
-        elseif kind == "vec4" then
-            shader.set_vec4(sh, name, args[1], args[2], args[3], args[4])
-        elseif n == 1 then
-            if type(v1) == "number" then
-                shader.set_float(sh, name, v1)
-            elseif type(v1) == "boolean" then
-                shader.set_int(sh, name, v1 and 1 or 0)
-            end
-        elseif n == 2 then
-            shader.set_vec2(sh, name, args[1], args[2])
-        elseif n == 3 then
-            shader.set_vec3(sh, name, args[1], args[2], args[3])
-        elseif n == 4 then
-            shader.set_vec4(sh, name, args[1], args[2], args[3], args[4])
-        end
-    end
-
-    local tex_slot = 0
-    for i = 1, #auto_textures do
-        while used_slots[tex_slot] do tex_slot = tex_slot + 1 end
-        local entry = auto_textures[i]
-        shader.set_texture(sh, entry[1], entry[2], tex_slot)
-        used_slots[tex_slot] = true
-        tex_slot = tex_slot + 1
-    end
-end
-
-function Surface:draw(x, y, w, h, override_shader)
-    local sh = override_shader or self.shader
-    if sh then
-        shader.use(sh)
-        shader.set_vec2(sh, "resolution", self.w, self.h)
-        apply_uniforms(sh, self.uniforms)
-    end
-
-    buffer.draw(self.buf, x, y, w, h)
-
-    if sh then
-        shader.reset()
-    end
-end
-
--- Render this surface directly into another surface (for multi-pass / ping-pong)
-function Surface:draw_to(dst, override_shader)
-    dst:begin_draw(0, 0, 0, 0)
-    self:draw(0, 0, dst.w, dst.h, override_shader)
-    dst:end_draw()
-end
-
-function Surface:destroy()
-    if self.buf then
-        buffer.destroy(self.buf)
-        self.buf = nil
-    end
-end
-
-return Surface
-LUA;
-
-register_builtin_surface :: (L: *Lua.lua_State) {
-    Lua.lua_getglobal(L, "package");
-    if Lua.lua_type(L, -1) != LUA_T_TABLE {
-        Lua.lua_pop(L, 1);
-        log_error("register_builtin_surface: Lua 'package' table not found\n");
-        return;
-    }
-
-    push_table_field(L, -1, "preload");
-    if Lua.lua_type(L, -1) != LUA_T_TABLE {
-        Lua.lua_pop(L, 2);
-        log_error("register_builtin_surface: Lua 'package.preload' table not found\n");
-        return;
-    }
-
-    if Lua.luaL_loadbuffer(L, BUILTIN_SURFACE_LUA.data, cast(u64) BUILTIN_SURFACE_LUA.count, "@builtin/surface.lua") != Lua.LUA_OK {
-        err := Lua.to_string(L, -1);
-        log_error("Failed to load built-in surface.lua: %\n", err);
-        Lua.lua_pop(L, 3);
-        return;
-    }
-
-    Lua.set_field(L, -2, "surface");
-    Lua.lua_pop(L, 2);
-}
-
-// ============================================================
-// draw.*
-// ============================================================
-
-// A window can draw in normalized coordinates (0..1 across the live window size). Buffers and
-// Surfaces always keep their own pixel coordinates; returning false here means raw pixels.
 draw_normalized_size :: () -> float, float, bool {
     if g_current_target != 0 return 1.0, 1.0, false;
     win := window_get_active();
@@ -218,8 +5,9 @@ draw_normalized_size :: () -> float, float, bool {
     return cast(float) win.width, cast(float) win.height, true;
 }
 
+// Internally used, not binded...
 // r, g, b, a (numbers, a defaults to 1), or one "#rrggbb" / "#rrggbbaa" string.
-draw_color :: (L: *Lua.lua_State, first: s32) -> Vector4 {
+lua_draw_color :: (L: *Lua.lua_State, first: s32) -> Vector4 {
     if Lua.lua_type(L, first) == LUA_T_STRING return parse_hex_color(Lua.to_string(L, first));
     return .{
         cast(float) Lua.luaL_optnumber(L, first + 0, 1.0),
@@ -236,7 +24,7 @@ lua_draw_rect :: (L: *Lua.lua_State) -> s32 #c_call {
         y := cast(float) Lua.luaL_checknumber(L, 2);
         w := cast(float) Lua.luaL_checknumber(L, 3);
         h := cast(float) Lua.luaL_checknumber(L, 4);
-        c := draw_color(L, 5);
+        c := lua_draw_color(L, 5);
 
         nw, nh, normalized := draw_normalized_size();
         if normalized {
@@ -258,7 +46,7 @@ lua_draw_rect_outline :: (L: *Lua.lua_State) -> s32 #c_call {
         w := cast(float) Lua.luaL_checknumber(L, 3);
         h := cast(float) Lua.luaL_checknumber(L, 4);
         t := cast(float) Lua.luaL_checknumber(L, 5);
-        c := draw_color(L, 6);
+        c := lua_draw_color(L, 6);
 
         t = min(max(t, 0), min(w, h) * 0.5);
         if t > 0 {
@@ -279,7 +67,7 @@ lua_draw_circle_outline :: (L: *Lua.lua_State) -> s32 #c_call {
         cy     := cast(float) Lua.luaL_checknumber(L, 2);
         radius := cast(float) Lua.luaL_checknumber(L, 3);
         t      := cast(float) Lua.luaL_checknumber(L, 4);
-        c      := draw_color(L, 5);
+        c      := lua_draw_color(L, 5);
 
         auto := clamp(cast(s32) (radius * 1.5), 16, 128);
         segments := cast(s32) Lua.luaL_optinteger(L, 9, auto);
@@ -311,7 +99,7 @@ lua_draw_circle :: (L: *Lua.lua_State) -> s32 #c_call {
         cx     := cast(float) Lua.luaL_checknumber(L, 1);
         cy     := cast(float) Lua.luaL_checknumber(L, 2);
         radius := cast(float) Lua.luaL_checknumber(L, 3);
-        c      := draw_color(L, 4);
+        c      := lua_draw_color(L, 4);
 
         nw, nh, normalized := draw_normalized_size();
         if normalized {
@@ -346,7 +134,7 @@ lua_draw_line :: (L: *Lua.lua_State) -> s32 #c_call {
         x2 := cast(float) Lua.luaL_checknumber(L, 3);
         y2 := cast(float) Lua.luaL_checknumber(L, 4);
         t  := cast(float) Lua.luaL_optnumber(L, 5, 1.0);
-        c  := draw_color(L, 6);
+        c  := lua_draw_color(L, 6);
 
         nw, nh, normalized := draw_normalized_size();
         if normalized {
@@ -370,10 +158,6 @@ lua_draw_line :: (L: *Lua.lua_State) -> s32 #c_call {
     }
     return 0;
 }
-
-// ============================================================
-// shader.*
-// ============================================================
 
 SHADER_PRELUDE :: #string GLSL
 OUT_IN vec4 vertex_color;
@@ -436,7 +220,6 @@ shader_compile_from_disk :: (entry: *Shader_Entry) {
     if !exists {
         if is_initial {
             log_error("shader.load: can't read '%'\n", entry.path);
-            // Stop retrying through the pending path; the modtime poll picks it up once it exists.
             entry.pending = false;
         }
         return;
@@ -571,7 +354,8 @@ lua_shader_reset :: (L: *Lua.lua_State) -> s32 #c_call {
     return 0;
 }
 
-uniform_location :: (L: *Lua.lua_State) -> *Shader_Entry, s32 {
+// Internally used, not binded
+lua_uniform_location :: (L: *Lua.lua_State) -> *Shader_Entry, s32 {
     entry := shader_get(cast(s64) Lua.luaL_checkinteger(L, 1));
     name  := Lua.check_string(L, 2);
     if !entry || entry.shader.gl_handle == 0 return null, -1;
@@ -584,7 +368,7 @@ uniform_location :: (L: *Lua.lua_State) -> *Shader_Entry, s32 {
 // shader.set_int(sh, name, v)
 lua_shader_set_int :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
-        entry, loc := uniform_location(L);
+        entry, loc := lua_uniform_location(L);
         if entry && loc >= 0 GL.gl.glUniform1i(loc, cast(s32) Lua.luaL_checkinteger(L, 3));
     }
     return 0;
@@ -593,7 +377,7 @@ lua_shader_set_int :: (L: *Lua.lua_State) -> s32 #c_call {
 // shader.set_float(sh, name, v)
 lua_shader_set_float :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
-        entry, loc := uniform_location(L);
+        entry, loc := lua_uniform_location(L);
         if entry && loc >= 0 GL.gl.glUniform1f(loc, cast(float) Lua.luaL_checknumber(L, 3));
     }
     return 0;
@@ -602,7 +386,7 @@ lua_shader_set_float :: (L: *Lua.lua_State) -> s32 #c_call {
 // shader.set_vec2(sh, name, x, y)
 lua_shader_set_vec2 :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
-        entry, loc := uniform_location(L);
+        entry, loc := lua_uniform_location(L);
         if entry && loc >= 0 {
             GL.gl.glUniform2f(loc, cast(float) Lua.luaL_checknumber(L, 3), cast(float) Lua.luaL_checknumber(L, 4));
         }
@@ -613,7 +397,7 @@ lua_shader_set_vec2 :: (L: *Lua.lua_State) -> s32 #c_call {
 // shader.set_vec3(sh, name, x, y, z)
 lua_shader_set_vec3 :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
-        entry, loc := uniform_location(L);
+        entry, loc := lua_uniform_location(L);
         if entry && loc >= 0 {
             GL.gl.glUniform3f(loc,
                 cast(float) Lua.luaL_checknumber(L, 3), cast(float) Lua.luaL_checknumber(L, 4),
@@ -626,7 +410,7 @@ lua_shader_set_vec3 :: (L: *Lua.lua_State) -> s32 #c_call {
 // shader.set_vec4(sh, name, x, y, z, w)
 lua_shader_set_vec4 :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
-        entry, loc := uniform_location(L);
+        entry, loc := lua_uniform_location(L);
         if entry && loc >= 0 {
             GL.gl.glUniform4f(loc,
                 cast(float) Lua.luaL_checknumber(L, 3), cast(float) Lua.luaL_checknumber(L, 4),
@@ -639,7 +423,7 @@ lua_shader_set_vec4 :: (L: *Lua.lua_State) -> s32 #c_call {
 // shader.set_texture(sh, name, buf_or_image, slot?)
 lua_shader_set_texture :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
-        entry, loc := uniform_location(L);
+        entry, loc := lua_uniform_location(L);
         gl_texture := texture_gl_handle(cast(s64) Lua.luaL_checkinteger(L, 3)); // a buffer or an image
         slot := cast(s32) Lua.luaL_optinteger(L, 4, 0);
         if entry && loc >= 0 && gl_texture != 0 {
@@ -653,14 +437,10 @@ lua_shader_set_texture :: (L: *Lua.lua_State) -> s32 #c_call {
     return 0;
 }
 
-// ============================================================
-// buffer.* (offscreen RGBA8 render targets)
-// ============================================================
-
 Buffer :: struct {
     texture: Simp.Texture;
     w, h:    s32;
-    sampler: Sampler;   // kept here: a resize makes a new texture, which gets the same settings
+    sampler: Sampler; // kept here: a resize makes a new texture, which gets the same settings
 }
 
 g_buffers:           [..] *Buffer;
@@ -782,7 +562,7 @@ lua_buffer_begin :: (L: *Lua.lua_State) -> s32 #c_call {
         Simp.immediate_flush();
         array_add(*g_target_stack, g_current_target);
         buffer_target_apply(handle);
-        clip_enter_target(); // before the clear: a scissor would limit it
+        clip_enter_target();
         Simp.clear_render_target(
             cast(float) Lua.luaL_optnumber(L, 2, 0.0), cast(float) Lua.luaL_optnumber(L, 3, 0.0),
             cast(float) Lua.luaL_optnumber(L, 4, 0.0), cast(float) Lua.luaL_optnumber(L, 5, 0.0));
@@ -873,10 +653,6 @@ lua_buffer_destroy :: (L: *Lua.lua_State) -> s32 #c_call {
     return 0;
 }
 
-// ============================================================
-// Frame/lifetime hooks, called from main.jai & window_bindings.jai
-// ============================================================
-
 graphics_end_frame :: () {
     if g_target_stack.count > 0 {
         if !g_warned_unfinished {
@@ -956,8 +732,6 @@ graphics_bindings_register :: (L: *Lua.lua_State) {
         .{ "set_filter", lua_buffer_set_filter },
         .{ "set_wrap",   lua_buffer_set_wrap },
     ]);
-
-    register_builtin_surface(L);
 }
 
 #import "File";

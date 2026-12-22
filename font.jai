@@ -1,25 +1,3 @@
-// font.* and draw.text / draw.text_wrapped, built on Simp's dynamic fonts.
-//
-//   local f = font.load("Noto Serif", { size = 32, bold = true, italic = true })
-//   font.load("/path/to/file.ttf", { size = 20 })      -- a file path: its style is what it is
-//   draw.text(f, "hello", x, y, r, g, b, a, { align = "center", underline = true })
-//   draw.text(f, "hello", x, y, "#ff8800")             -- or a colour string: #rgb #rrggbb #rrggbbaa
-//   draw.text_wrapped(f, text, x, y, max_w, r, g, b, a, { align = "right", line_height = 28 })
-//   w, h        = font.measure(f, text)                -- also f:measure(text)
-//   w, h, lines = font.measure_wrapped(f, text, max_w)
-//   lines       = font.wrap(f, text, max_w)            -- a plain table of strings
-//   ascent, descent, line_height = font.metrics(f)
-//   f:destroy()
-//
-// (x, y) is the top-left of the first line. "\n" always breaks a line. `bold` and `italic` pick the
-// real face through fontconfig (nothing is synthesised) and do nothing for a file path.
-//
-// A character the font lacks is drawn from another font that has it (CJK, symbols, arrows, ...),
-// asked of fontconfig (`fc-match sans:charset=<char>`) once per character, in the background: the
-// frame that first meets it shows the font's own replacement glyph, a later one the real thing.
-// Only scalable fonts are used, so bitmap emoji fonts are skipped. Zero-width characters are not
-// drawn.
-
 #import "Process";
 #import "Hash_Table";
 Unicode :: #import "Unicode";
@@ -358,7 +336,7 @@ parse_hex_color :: (text: string) -> Vector4 {
 // argument is.
 text_color :: (L: *Lua.lua_State, first: s32) -> Vector4, s32 {
     if Lua.lua_type(L, first) == LUA_T_STRING return parse_hex_color(Lua.to_string(L, first)), first + 1;
-    c := draw_color(L, first);
+    c := lua_draw_color(L, first);
     return c, first + 4;
 }
 

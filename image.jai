@@ -359,7 +359,7 @@ lua_draw_image :: (L: *Lua.lua_State) -> s32 #c_call {
 
         next: s32 = 6;
         if Lua.lua_type(L, 6) == LUA_T_STRING { tint = parse_hex_color(Lua.to_string(L, 6)); next = 7; }
-        else if Lua.lua_type(L, 6) == LUA_T_NUMBER { tint = draw_color(L, 6); next = 10; }
+        else if Lua.lua_type(L, 6) == LUA_T_NUMBER { tint = lua_draw_color(L, 6); next = 10; }
         if Lua.lua_type(L, next) == LUA_T_TABLE || Lua.lua_type(L, 4) == LUA_T_TABLE {
             opts_at := ifx Lua.lua_type(L, 4) == LUA_T_TABLE then cast(s32) 4 else next;
             flip_x = opt_table_bool(L, opts_at, "flip_x", false);
@@ -412,7 +412,7 @@ lua_draw_shader_rect :: (L: *Lua.lua_State) -> s32 #c_call {
             x *= nw; y *= nh;
             w *= nw; h *= nh;
         }
-        draw_textured_quad(white_texture(), x, y, w, h, draw_color(L, 5), 0, 1, 1, 0);
+        draw_textured_quad(white_texture(), x, y, w, h, lua_draw_color(L, 5), 0, 1, 1, 0);
     }
     return 0;
 }
