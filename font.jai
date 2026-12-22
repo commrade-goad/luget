@@ -1,12 +1,3 @@
-#import "Process";
-#import "Hash_Table";
-Unicode :: #import "Unicode";
-FT :: #import "freetype";
-
-// ============================================================
-// Fonts
-// ============================================================
-
 Font_Entry :: struct {
     file:  string;
     size:  int;
@@ -538,3 +529,8 @@ font_bindings_register :: (L: *Lua.lua_State) {
     ok, err := Lua.do_string(L, FONT_LUA, "@font.lua");
     if !ok log_error("font: %\n", err);
 }
+
+#import "Process";
+#import "Hash_Table";
+Unicode :: #import "Unicode";
+FT :: #import "freetype";

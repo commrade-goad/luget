@@ -31,7 +31,6 @@ main :: () {
     graphics_bindings_register(L);
     loop_bindings_register(L);
     jobs_bindings_register(L);
-    text_edit_register(L);
     set_package_path(L);
     install_require_wrapper(L);
     install_embedded_libs(L);
@@ -153,7 +152,6 @@ Lua :: #import "luajit";
 #load "image.jai";
 #load "loop.jai";
 #load "jobs.jai";
-#load "text_edit.jai";
 #load "errors.jai";
 #load "embedded_libs.jai";
 #load "script.jai";
