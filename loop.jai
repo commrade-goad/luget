@@ -1,20 +1,3 @@
-// The wait between frames.
-//
-// Instead of sleeping a fixed time and looking at everything again, the loop sleeps in poll(2) on:
-//   - the X connection (events, Expose, a monitor being plugged in)
-//   - inotify (the script, the modules it requires, the shaders: changed on disk)
-//   - the pipes of the commands started with proc.exec
-//   - any file descriptor a script asked for with loop.watch_fd (a D-Bus socket, a FIFO, a socket)
-// and wakes up for exactly one of those, or when the next frame is due.
-//
-// A script is either animating or idle:
-//   window.animate(true)    frames at the target fps, whatever happens (the default: what a game
-//                           or a clock with a ticking second hand wants)
-//   window.animate(false)   no frames until there is a reason: an Expose, input, a resize, a
-//                           finished command, a reload, window.request_redraw(), or the time set with
-//                           window.wake_in(seconds). A window nobody looks at then costs no CPU.
-// In both, `update(dt)` runs on every wake-up and `render()` only when a frame is due.
-
 g_animating:     bool = true;
 g_redraw:        bool = true;   // draw once more, whatever the mode
 g_wake_at:       float64 = -1;  // a frame was asked for at this time (window.wake_in)

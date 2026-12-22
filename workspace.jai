@@ -1,12 +1,3 @@
-// EWMH workspace observation and switching.
-//
-// Watches these properties on the root window:
-//   _NET_NUMBER_OF_DESKTOPS, _NET_CURRENT_DESKTOP, _NET_DESKTOP_NAMES,
-//   _NET_CLIENT_LIST, _NET_CLIENT_LIST_STACKING, _NET_ACTIVE_WINDOW
-// and _NET_WM_DESKTOP on every client in the two client lists (0xFFFFFFFF = "all").
-// When one changes, the main loop calls the optional Lua hook on_workspace_changed(state),
-// where state is the same table workspace.state() returns.
-
 g_workspace_dirty:          bool;
 g_workspace_watches_dirty:  bool = true;
 g_workspace_watched:        [..] Window;
@@ -66,7 +57,6 @@ workspace_refresh_watches :: (display: *Display) {
         array_add(*g_workspace_watched, xid);
     }
 
-    // Forget watches that are no longer in either client list.
     i := 0;
     while i < g_workspace_watched.count {
         if !array_find(desired, g_workspace_watched[i]) {
@@ -83,8 +73,6 @@ workspace_note_structure_change :: () {
     g_workspace_watches_dirty = true;
 }
 
-// Interned once: every property change of every watched client passes through the handler below,
-// and an XInternAtom per comparison is a server round trip each.
 Workspace_Atoms :: struct {
     ready: bool;
     number_of_desktops, current_desktop, desktop_names, client_list, client_list_stacking, active_window, wm_desktop: Atom;
@@ -123,7 +111,6 @@ workspace_handle_property_notify :: (display: *Display, event: XPropertyEvent) {
     }
 }
 
-// Reads a root CARDINAL/WINDOW property as a 32-bit value.
 workspace_root_u32 :: (display: *Display, root: Window, name: string) -> u32, bool {
     atom := XInternAtom(display, temp_c_string(name), 0);
     data, actual_type, format, count, ok := read_x_property(display, root, atom);
@@ -134,7 +121,7 @@ workspace_root_u32 :: (display: *Display, root: Window, name: string) -> u32, bo
     return x_prop_u32(values[0]), true;
 }
 
-push_desktop_value :: (L: *Lua.lua_State, desktop: u32, valid: bool) {
+lua_push_desktop_value :: (L: *Lua.lua_State, desktop: u32, valid: bool) {
     if !valid {
         Lua.lua_pushnil(L);
     } else if desktop == 0xFFFFFFFF {
@@ -144,7 +131,7 @@ push_desktop_value :: (L: *Lua.lua_State, desktop: u32, valid: bool) {
     }
 }
 
-push_xid_array_table :: (L: *Lua.lua_State, list: [] Window) {
+lua_push_xid_array_table :: (L: *Lua.lua_State, list: [] Window) {
     Lua.lua_createtable(L, cast(s32) list.count, 0);
     for xid, idx: list {
         Lua.lua_pushinteger(L, cast(s64) xid);
@@ -152,7 +139,7 @@ push_xid_array_table :: (L: *Lua.lua_State, list: [] Window) {
     }
 }
 
-push_workspace_state_table :: (L: *Lua.lua_State) {
+lua_push_workspace_state_table :: (L: *Lua.lua_State) {
     display := ensure_x_display();
     if !display {
         Lua.lua_createtable(L, 0, 0);
@@ -163,9 +150,9 @@ push_workspace_state_table :: (L: *Lua.lua_State) {
 
     root := XRootWindow(display, XDefaultScreen(display));
 
-    number, has_number := workspace_root_u32(display, root, "_NET_NUMBER_OF_DESKTOPS");
+    number, has_number   := workspace_root_u32(display, root, "_NET_NUMBER_OF_DESKTOPS");
     current, has_current := workspace_root_u32(display, root, "_NET_CURRENT_DESKTOP");
-    active, has_active := workspace_root_u32(display, root, "_NET_ACTIVE_WINDOW");
+    active, has_active   := workspace_root_u32(display, root, "_NET_ACTIVE_WINDOW");
 
     client_list: [..] Window;
     client_list.allocator = temp;
@@ -181,11 +168,8 @@ push_workspace_state_table :: (L: *Lua.lua_State) {
         if !array_find(all_clients, xid) array_add(*all_clients, xid);
     }
 
-    // Root table.
     Lua.lua_createtable(L, 0, 18);
 
-    // Names table (_NET_DESKTOP_NAMES is a NUL-separated UTF-8 string list), also kept under
-    // desktop_names.
     names_atom := XInternAtom(display, "_NET_DESKTOP_NAMES", 0);
     names_data, names_type, names_format, names_count, names_ok := read_x_property(display, root, names_atom);
     names_len: s32 = 0;
@@ -211,14 +195,13 @@ push_workspace_state_table :: (L: *Lua.lua_State) {
             names_len = idx;
         }
     }
-    // Keep the same table under both `names` and `desktop_names`.
     Lua.lua_pushvalue(L, -1);
     Lua.set_field(L, -3, "names");
     Lua.set_field(L, -2, "desktop_names");
 
-    actual_number := ifx has_number then number else cast(u32) names_len;
+    actual_number  := ifx has_number then number else cast(u32) names_len;
     actual_current := ifx has_current then current else cast(u32) 0;
-    actual_active := ifx has_active then active else cast(u32) 0;
+    actual_active  := ifx has_active then active else cast(u32) 0;
 
     push_ints :: (L: *Lua.lua_State, value: s64, names: [] string) {
         for names {
@@ -227,20 +210,18 @@ push_workspace_state_table :: (L: *Lua.lua_State) {
         }
     }
 
-    push_ints(L, cast(s64) actual_number, .[ "number", "count", "number_of_desktops" ]);
+    push_ints(L, cast(s64) actual_number,  .[ "number", "count", "number_of_desktops" ]);
     push_ints(L, cast(s64) actual_current, .[ "current", "current_desktop" ]);
-    push_ints(L, cast(s64) actual_active, .[ "active", "active_window" ]);
+    push_ints(L, cast(s64) actual_active,  .[ "active", "active_window" ]);
 
-    // Client lists.
-    push_xid_array_table(L, client_list);
+    lua_push_xid_array_table(L, client_list);
     Lua.set_field(L, -2, "client_list");
 
-    push_xid_array_table(L, stacking_list);
+    lua_push_xid_array_table(L, stacking_list);
     Lua.lua_pushvalue(L, -1);
     Lua.set_field(L, -3, "stacking");
     Lua.set_field(L, -2, "client_list_stacking");
 
-    // One property read per client, used for both tables below.
     Client_Desktop :: struct { desktop: u32; valid: bool; }
     desktops: [..] Client_Desktop;
     desktops.allocator = temp;
@@ -256,7 +237,7 @@ push_workspace_state_table :: (L: *Lua.lua_State) {
         Lua.lua_createtable(L, 0, 2);
         Lua.lua_pushinteger(L, cast(s64) xid);
         Lua.set_field(L, -2, "window");
-        push_desktop_value(L, desktop, has_desktop);
+        lua_push_desktop_value(L, desktop, has_desktop);
         Lua.set_field(L, -2, "desktop");
         Lua.lua_rawseti(L, -2, cast(s32) (idx + 1));
     }
@@ -267,7 +248,7 @@ push_workspace_state_table :: (L: *Lua.lua_State) {
     for xid, idx: all_clients {
         desktop, has_desktop := desktops[idx].desktop, desktops[idx].valid;
         Lua.lua_pushinteger(L, cast(s64) xid);
-        push_desktop_value(L, desktop, has_desktop);
+        lua_push_desktop_value(L, desktop, has_desktop);
         Lua.lua_settable(L, -3);
     }
     Lua.set_field(L, -2, "client_desktops");
@@ -277,7 +258,7 @@ push_workspace_state_table :: (L: *Lua.lua_State) {
 //                        active_window, clients, client_desktops, ... }
 lua_workspace_state :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
-        push_workspace_state_table(L);
+        lua_push_workspace_state_table(L);
     }
     return 1;
 }
@@ -327,13 +308,10 @@ workspace_bindings_register :: (L: *Lua.lua_State) {
     ]);
 }
 
-// Called once per main-loop iteration after poll_events().
 workspace_poll :: (L: *Lua.lua_State) {
     display := x_global_display;
     if !display return;
 
-    // Without a hook nobody listens: do not select PropertyChange on every client (each title change
-    // of every window would wake the idle loop for nothing).
     Lua.lua_getglobal(L, "on_workspace_changed");
     if !Lua.lua_isfunction(L, -1) {
         Lua.lua_pop(L, 1);
@@ -348,7 +326,7 @@ workspace_poll :: (L: *Lua.lua_State) {
 
     if g_workspace_dirty {
         g_workspace_dirty = false;
-        push_workspace_state_table(L);
+        lua_push_workspace_state_table(L);
         if Lua.lua_pcall(L, 1, 0, 0) != Lua.LUA_OK {
             err := copy_string(Lua.to_string(L, -1),, temp);
             Lua.lua_pop(L, 1);
