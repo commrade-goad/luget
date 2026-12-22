@@ -29,8 +29,6 @@ int XFlush(Display *dpy);
 int XScreenSaverQueryExtension(Display *dpy, int *event_base, int *error_base);
 int XScreenSaverQueryInfo(Display *dpy, unsigned long drawable, XScreenSaverInfo *info);
 void XScreenSaverSuspend(Display *dpy, int suspend);
-typedef struct { long tv_sec; long tv_nsec; } xss_timespec;
-int clock_gettime(int clk, xss_timespec *ts);
 ]]
 
 local M = {}
@@ -38,13 +36,9 @@ local M = {}
 local x11, xs
 local dpy, root
 local info = ffi.new("XScreenSaverInfo[1]")
-local ts = ffi.new("xss_timespec[1]")
 local has_suspend = false
 
-local function now()
-    ffi.C.clock_gettime(1, ts) -- CLOCK_MONOTONIC
-    return tonumber(ts[0].tv_sec) + tonumber(ts[0].tv_nsec) * 1e-9
-end
+local now = require("sysfs").now   -- monotonic seconds
 M.now = now
 
 local function connect()

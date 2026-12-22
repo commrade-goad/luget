@@ -131,14 +131,17 @@ function M.update()
         M.stop()
         return
     end
+    local wait
     if active() then
         local t = xss.now()
         if t >= next_keepalive then
             xss.reset()    -- also covers servers where XScreenSaverSuspend is missing
             next_keepalive = t + opts.keepalive
         end
+        wait = math.max(next_keepalive - t, 0.05)   -- the only timer needed: the next keepalive
     end
-    if window and window.wake_in then window.wake_in(opts.poll) end
+    if not bus.watched then wait = opts.poll end     -- no loop.watch_fd: poll the bus
+    if wait and window and window.wake_in then window.wake_in(wait) end
 end
 
 return M

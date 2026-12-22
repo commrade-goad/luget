@@ -267,6 +267,7 @@ main :: () {
 
         if fonts_poll() g_redraw = true;   // a fallback glyph arrived
         if jobs_pump(now) g_redraw = true; // a command finished (and its callback ran)
+        fd_watches_pump();                 // descriptors scripts asked to be woken for
 
         // Files changed on disk: inotify says so; only then is the modification time looked at.
         files_changed := watch_changed();

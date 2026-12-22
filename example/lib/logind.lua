@@ -47,7 +47,7 @@ function M.inhibit_sleep(who, why) return M.inhibit("sleep", who, why, "delay") 
 function M.update()
     if not bus then return end
     if bus:poll() == nil then bus:close(); bus = nil; return end
-    if window and window.wake_in then window.wake_in(0.5) end
+    if not bus.watched and window and window.wake_in then window.wake_in(0.5) end
 end
 
 function M.stop() if bus then bus:close(); bus = nil end end

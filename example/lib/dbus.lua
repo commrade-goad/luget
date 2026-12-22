@@ -11,7 +11,9 @@
 --   bus:subscribe({ interface = "org.freedesktop.DBus", member = "NameOwnerChanged" },
 --                 function(msg) print(msg.member, unpack(msg.args)) end)
 --   bus:emit("/org/example/Thing", "org.example.Thing", "Changed", "u", 3)   -- sig, values...
---   function update(dt) bus:poll() window.wake_in(0.25) end     -- pump incoming messages
+--   -- Incoming messages arrive by themselves: the connection is watched with loop.watch_fd, so the engine
+--   -- sleeps until the bus has something. (With dbus.connect(which, { watch = false }) call bus:poll()
+--   -- from update() and window.wake_in() a timer instead.)
 --
 -- Signatures use D-Bus syntax: basic types (y b n q i u x t d s o g h), arrays "as", "ai",
 -- dicts "a{sv}", structs "(si)" and variants "v" (pass { "s", "text" }, or a plain
@@ -49,6 +51,8 @@ void dbus_connection_close(DBusConnection *connection);
 void dbus_connection_unref(DBusConnection *connection);
 void dbus_connection_flush(DBusConnection *connection);
 unsigned int dbus_connection_get_is_connected(DBusConnection *connection);
+unsigned int dbus_connection_get_unix_fd(DBusConnection *connection, int *fd);
+int dbus_connection_get_dispatch_status(DBusConnection *connection);
 unsigned int dbus_connection_read_write(DBusConnection *connection, int timeout_ms);
 DBusMessage *dbus_connection_pop_message(DBusConnection *connection);
 unsigned int dbus_connection_send(DBusConnection *connection, DBusMessage *message, uint32_t *serial);
@@ -65,6 +69,7 @@ const char *dbus_message_get_interface(DBusMessage *message);
 const char *dbus_message_get_member(DBusMessage *message);
 const char *dbus_message_get_sender(DBusMessage *message);
 unsigned int dbus_message_get_no_reply(DBusMessage *message);
+void dbus_message_set_no_reply(DBusMessage *message, unsigned int no_reply);
 
 unsigned int dbus_message_iter_init(DBusMessage *message, DBusMessageIter *iter);
 void dbus_message_iter_init_append(DBusMessage *message, DBusMessageIter *iter);
@@ -300,13 +305,51 @@ local function error_text(e)
     return s
 end
 
-function M.connect(which)
+-- dbus.connect("session" | "system", { watch = true })
+-- When the engine has loop.watch_fd the connection is watched: the loop sleeps in poll(2) on the bus
+-- socket and wakes only when a message arrives, so there is nothing to poll. `watch = false` opts out
+-- (then call bus:poll() yourself from update() and window.wake_in() a timer).
+function M.connect(which, o)
     if not lib then return nil, "libdbus-1 not found" end
     local e = new_error()
     local conn = lib.dbus_bus_get_private(which == "system" and 1 or 0, e)
     if conn == nil then return nil, error_text(e) end
     lib.dbus_connection_set_exit_on_disconnect(conn, 0) -- libdbus would exit() the whole engine
-    return setmetatable({ conn = conn, methods = {}, subs = {}, closed = false }, Bus)
+    local bus = setmetatable({ conn = conn, methods = {}, subs = {}, closed = false }, Bus)
+    if not (o and o.watch == false) then bus:watch() end
+    return bus
+end
+
+local fd_out = ffi.new("int[1]")
+
+-- The socket descriptor of the connection (nil when libdbus has none).
+function Bus:fd()
+    if self.closed or lib.dbus_connection_get_unix_fd(self.conn, fd_out) == 0 then return nil end
+    return fd_out[0]
+end
+
+-- Has the engine wake up when the bus has something to read. Returns true when it is watched.
+-- Needs the engine's loop.watch_fd; without it you keep polling with bus:poll().
+function Bus:watch()
+    if self.watched then return true end
+    if not (loop and loop.watch_fd) then return false end
+    local fd = self:fd()
+    if not fd then return false end
+    self.watched_fd = fd
+    self.watched = loop.watch_fd(fd, function(_, _, _, closed)
+        if self.closed then return end
+        local r, why = self:poll()
+        if closed or r == nil then
+            self.watched = false
+            if self.on_disconnect then self.on_disconnect(why or "disconnected") end
+        end
+    end)
+    return self.watched
+end
+
+function Bus:unwatch()
+    if self.watched and loop then loop.unwatch_fd(self.watched_fd) end
+    self.watched = false
 end
 
 function Bus:name() return cstr(lib.dbus_bus_get_unique_name(self.conn)) end
@@ -314,6 +357,7 @@ function Bus:connected() return not self.closed and lib.dbus_connection_get_is_c
 
 function Bus:close()
     if self.closed then return end
+    self:unwatch()
     self.closed = true
     lib.dbus_connection_close(self.conn)
     lib.dbus_connection_unref(self.conn)
@@ -341,7 +385,41 @@ function Bus:call(dest, path, iface, method, sig, args, timeout)
     if reply == nil then return false, error_text(e) end
     local out = decode_iter(reply)
     lib.dbus_message_unref(reply)
+    -- Messages that arrived while we waited for the reply sit in libdbus's queue, where the socket
+    -- no longer shows them: ask for a wake-up so they are dispatched.
+    if lib.dbus_connection_get_dispatch_status(self.conn) == 0 and window and window.wake_in then
+        window.wake_in(0)
+    end
     return true, out
+end
+
+-- Fire and forget: no reply is awaited (use for player controls and anything that may hang).
+function Bus:send(dest, path, iface, method, sig, args)
+    local msg = lib.dbus_message_new_method_call(dest, path, iface, method)
+    if msg == nil then return false end
+    lib.dbus_message_set_no_reply(msg, 1)
+    append_all(msg, sig, args or {})
+    local ok = lib.dbus_connection_send(self.conn, msg, nil) ~= 0
+    lib.dbus_message_unref(msg)
+    lib.dbus_connection_flush(self.conn)
+    return ok
+end
+
+-- org.freedesktop.DBus.Properties helpers. get -> ok, value; get_all -> ok, { name = value }
+function Bus:get(dest, path, iface, prop, timeout)
+    local ok, r = self:call(dest, path, "org.freedesktop.DBus.Properties", "Get", "ss", { iface, prop }, timeout)
+    if not ok then return false, r end
+    return true, r[1]
+end
+
+function Bus:get_all(dest, path, iface, timeout)
+    local ok, r = self:call(dest, path, "org.freedesktop.DBus.Properties", "GetAll", "s", { iface }, timeout)
+    if not ok then return false, r end
+    return true, r[1]
+end
+
+function Bus:set(dest, path, iface, prop, vsig, value, timeout)
+    return self:call(dest, path, "org.freedesktop.DBus.Properties", "Set", "ssv", { iface, prop, { vsig, value } }, timeout)
 end
 
 function Bus:emit(path, iface, name, sig, ...)

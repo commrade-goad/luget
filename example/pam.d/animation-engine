@@ -1,0 +1,5 @@
+# Copy to /etc/pam.d/animation-engine (Debian/Ubuntu names; Arch uses `system-auth`):
+#   sudo install -m 644 pam.d/animation-engine /etc/pam.d/animation-engine
+# Then:  pam.check(user, password, { service = "animation-engine" })
+@include common-auth
+@include common-account

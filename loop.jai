@@ -4,6 +4,7 @@
 //   - the X connection (events, Expose, a monitor being plugged in)
 //   - inotify (the script, the modules it requires, the shaders: changed on disk)
 //   - the pipes of the commands started with proc.exec
+//   - any file descriptor a script asked for with loop.watch_fd (a D-Bus socket, a FIFO, a socket)
 // and wakes up for exactly one of those, or when the next frame is due.
 //
 // A script is either animating or idle:
@@ -68,6 +69,86 @@ watch_changed :: () -> bool {
 }
 
 // ============================================================
+// loop.watch_fd(fd, fn, mode?) / loop.unwatch_fd(fd): wake up for a descriptor
+// ============================================================
+//
+//   loop.watch_fd(fd, function(fd, readable, writable, closed) ... end)   -- mode "r" (default), "w" or "rw"
+//   loop.unwatch_fd(fd)
+//
+// The callback runs between frames, on the script's thread, when poll(2) says the descriptor is ready
+// (level triggered: drain it, or it fires again). It does not force a frame; call window.request_redraw()
+// if it changed what is on screen. Watching an fd that is already watched replaces its callback, so a
+// script that registers at load time does not pile up callbacks when it is reloaded. `closed` is true on
+// hang-up or error: that is the last call, the watch is dropped after it (as it is after a callback
+// error, which is shown as the error banner, and when the fd was closed without unwatching).
+
+Fd_Watch :: struct {
+    fd:     s32;
+    events: s16;
+    ref:    s32 = LUA_NOREF_JOB;
+}
+
+g_fd_watches: [..] Fd_Watch;
+g_fd_watch_L: *Lua.lua_State;
+
+fd_watch_find :: (fd: s32) -> s64 {
+    for g_fd_watches if it.fd == fd return it_index;
+    return -1;
+}
+
+fd_watch_remove :: (index: s64) {
+    if index < 0 || index >= g_fd_watches.count return;
+    w := g_fd_watches[index];
+    if g_fd_watch_L && w.ref != LUA_NOREF_JOB Lua.luaL_unref(g_fd_watch_L, LUA_REGISTRYINDEX, w.ref);
+    array_ordered_remove_by_index(*g_fd_watches, index);
+}
+
+fd_watches_collect :: (fds: *[..] pollfd) {
+    for g_fd_watches array_add(fds, .{fd = it.fd, events = it.events});
+}
+
+// How many descriptors are watched. The loop sleeps in poll(2) on them too; this looks at which are ready
+// and runs the callbacks. True if one ran.
+fd_watches_pump :: () -> bool {
+    if !g_fd_watches.count || !g_fd_watch_L return false;
+    L := g_fd_watch_L;
+
+    fds: [..] pollfd;
+    fds.allocator = temporary_allocator;
+    fd_watches_collect(*fds);
+    if poll(fds.data, cast(u64) fds.count, 0) <= 0 return false;
+
+    ran := false;
+    for fds {
+        revents := it.revents;
+        if !revents continue;
+        index := fd_watch_find(it.fd);
+        if index < 0 continue; // a callback before this one removed it
+        if revents & POLLNVAL { fd_watch_remove(index); continue; } // closed behind our back
+
+        readable := (revents & (POLLIN | POLLPRI)) != 0;
+        writable := (revents & POLLOUT) != 0;
+        closed   := (revents & (POLLHUP | POLLERR)) != 0;
+
+        Lua.lua_rawgeti(L, LUA_REGISTRYINDEX, g_fd_watches[index].ref);
+        Lua.lua_pushinteger(L, it.fd);
+        Lua.push_bool(L, readable);
+        Lua.push_bool(L, writable);
+        Lua.push_bool(L, closed);
+        ok := Lua.lua_pcall(L, 4, 0, 0) == Lua.LUA_OK;
+        ran = true;
+        if !ok {
+            err := copy_string(Lua.to_string(L, -1),, temporary_allocator);
+            Lua.lua_pop(L, 1);
+            log_error("Lua error in loop.watch_fd callback: %\n", err);
+            error_set("loop.watch_fd callback", err);
+        }
+        if !ok || closed fd_watch_remove(fd_watch_find(it.fd));
+    }
+    return ran;
+}
+
+// ============================================================
 // poll(2)
 // ============================================================
 
@@ -86,6 +167,7 @@ loop_wait :: (seconds: float64, windows_exist: bool) {
     if display && windows_exist array_add(*fds, .{fd = XConnectionNumber(display), events = POLLIN});
     if g_watch_fd >= 0 array_add(*fds, .{fd = g_watch_fd, events = POLLIN});
     jobs_collect_fds(*fds);
+    fd_watches_collect(*fds);
     if fds.count == 0 { sleep_milliseconds(cast(s32) (seconds * 1000)); return; }
     poll(fds.data, cast(u64) fds.count, cast(s32) (seconds * 1000) + 1);
 }
@@ -138,7 +220,59 @@ lua_window_wake_in :: (L: *Lua.lua_State) -> s32 #c_call {
     return 0;
 }
 
+lua_loop_watch_fd :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        fd := cast(s32) Lua.luaL_checknumber(L, 1);
+        if !Lua.lua_isfunction(L, 2) {
+            Lua.luaL_error(L, "loop.watch_fd(fd, fn, mode?): fn must be a function");
+            return 0;
+        }
+        events: s16 = POLLIN;
+        if Lua.lua_type(L, 3) == LUA_T_STRING {
+            mode := to_string(Lua.lua_tolstring(L, 3, null));
+            events = 0;
+            for 0..mode.count - 1 {
+                if mode[it] == #char "r" events |= POLLIN;
+                if mode[it] == #char "w" events |= POLLOUT;
+            }
+            if !events events = POLLIN;
+        }
+        if fd < 0 {
+            Lua.push_bool(L, false);
+            return 1;
+        }
+
+        g_fd_watch_L = L;
+        Lua.lua_pushvalue(L, 2);
+        ref := Lua.luaL_ref(L, LUA_REGISTRYINDEX);
+        index := fd_watch_find(fd);
+        if index >= 0 {
+            Lua.luaL_unref(L, LUA_REGISTRYINDEX, g_fd_watches[index].ref);
+            g_fd_watches[index].ref = ref;
+            g_fd_watches[index].events = events;
+        } else {
+            array_add(*g_fd_watches, .{fd = fd, events = events, ref = ref});
+        }
+        Lua.push_bool(L, true);
+    }
+    return 1;
+}
+
+lua_loop_unwatch_fd :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        index := fd_watch_find(cast(s32) Lua.luaL_checknumber(L, 1));
+        found := index >= 0;
+        fd_watch_remove(index);
+        Lua.push_bool(L, found);
+    }
+    return 1;
+}
+
 loop_bindings_register :: (L: *Lua.lua_State) {
+    register_module(L, "loop", .[
+        .{ "watch_fd",   lua_loop_watch_fd },
+        .{ "unwatch_fd", lua_loop_unwatch_fd },
+    ]);
     Lua.lua_getglobal(L, "window");
     Lua.lua_pushcclosure(L, lua_window_animate, 0);        Lua.set_field(L, -2, "animate");
     Lua.lua_pushcclosure(L, lua_window_is_animating, 0);   Lua.set_field(L, -2, "is_animating");
