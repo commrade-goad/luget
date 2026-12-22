@@ -567,11 +567,6 @@ set_window_state :: (win: *CWindow, name: string, enabled: bool) -> bool {
     return true;
 }
 
-// LAST REFACTOR HERE
-// ============================================================
-// X11 property helpers
-// ============================================================
-
 // Reads the whole property. Returns (data, actual_type, format, count, ok); the caller frees
 // `data` with XFree. Xlib hands format-32 items back as native longs (s64 on LP64).
 read_x_property :: (display: *Display, window: Window, atom: Atom) -> *u8, Atom, s32, u64, bool {
@@ -591,8 +586,6 @@ read_x_property :: (display: *Display, window: Window, atom: Atom) -> *u8, Atom,
     return data, actual_type, actual_format, count, true;
 }
 
-// Format-32 property data is returned as native longs; Xlib may sign-extend the high bit.
-// Mask back to the low 32 bits before converting to unsigned IDs/indices/Atoms.
 x_prop_u64 :: (v: s64) -> u64 {
     return cast(u64) (v & 0xFFFFFFFF);
 }
@@ -783,10 +776,6 @@ set_ewmh_window_type :: (win: *CWindow, types: EWMH_Window_Type) {
     XFlush(win.display);
 }
 
-// ============================================================
-// Shared multi-window event pump
-// ============================================================
-
 // The unshifted keysym of a key event. Keypad keys report their navigation meaning (KP_End, KP_Left,
 // ...) at index 0 while NumLock is off and the digit at index 1, so "kp1" would only match with
 // NumLock on. Map them to the digit/KP_Decimal so a key means the same thing either way.
@@ -812,9 +801,6 @@ mark_all_stacking_dirty :: (windows: [] *CWindow) {
     }
 }
 
-// Monitors plugged in or out, modes changed: RandR tells the root window. Done once, when the
-// first window exists. The event arrives as `g_monitors_changed`, which main hands to the script
-// as on_monitors_changed().
 monitor_events_init :: (display: *Display) {
     if g_randr_listening return;
     g_randr_listening = true;
@@ -826,8 +812,6 @@ monitor_events_init :: (display: *Display) {
     g_randr_event_base = event_base;
 }
 
-// Clears the per-frame edge inputs after update()/render() consumed them. Held state
-// (keys_down, mouse_down) is kept.
 clear_frame_input_edges :: () {
     for win: g_windows {
         if !win continue;
@@ -1062,10 +1046,6 @@ poll_events :: (windows: [] *CWindow) {
     }
 }
 
-// ============================================================
-// Rendering helpers (frame sleeping lives once in main.jai)
-// ============================================================
-
 begin_drawing :: (win: *CWindow) {
     Simp.set_render_target(win.window, .LEFT_HANDED);
     win.drawing = true;
@@ -1087,15 +1067,11 @@ set_window_background_color :: (win: *CWindow, r, g, b, a: float) {
 }
 
 end_drawing :: (win: *CWindow) {
-    draw_error_banner(win, false); // only when a script error is showing
+    draw_error_banner(win, false);
     Simp.immediate_flush();
     win.drawing = false;
     Simp.swap_buffers(win.window);
 }
-
-// ============================================================
-// Geometry / EWMH struts / stacking occlusion
-// ============================================================
 
 // Selects the monitor containing the window center (then the largest overlap, then primary).
 monitor_for_window :: (win: *CWindow) -> Monitor, bool {
@@ -1263,7 +1239,6 @@ set_window_size :: (win: *CWindow, width: s64, height: s64) {
     win.width  = width;
     win.height = height;
 
-    // Keep the min/max hints in sync with a fixed-size window explicitly resized by the script.
     if !win.resizable set_window_resizable(win, false);
 
     XResizeWindow(win.display, win.window, cast(u32) width, cast(u32) height);
@@ -1360,52 +1335,6 @@ g_target_fps:       s64 = DEFAULT_TARGET_FPS;
 g_ever_had_window:  bool;
 g_app_quit:         bool;
 
-// --- Small Lua table registration & inspection helpers ---
-Lua_Reg :: struct {
-    name: string;
-    fn:   Lua.lua_CFunction;
-}
-
-register_module :: (L: *Lua.lua_State, mod_name: string, funcs: [] Lua_Reg) {
-    Lua.lua_createtable(L, 0, cast(s32) funcs.count);
-    for funcs {
-        Lua.lua_pushcclosure(L, it.fn, 0);
-        Lua.set_field(L, -2, it.name);
-    }
-    Lua.lua_setglobal(L, mod_name);
-}
-
-push_table_field :: (L: *Lua.lua_State, table_idx: s32, key: string) {
-    abs_idx := ifx table_idx < 0 then Lua.lua_gettop(L) + table_idx + 1 else table_idx;
-    Lua.lua_pushlstring(L, key.data, cast(u64) key.count);
-    Lua.lua_gettable(L, abs_idx);
-}
-
-opt_table_int :: (L: *Lua.lua_State, table_idx: s32, key: string, default: s64) -> s64 {
-    push_table_field(L, table_idx, key);
-    defer Lua.lua_pop(L, 1);
-    if Lua.lua_isnumber(L, -1) return cast(s64) Lua.lua_tointeger(L, -1);
-    return default;
-}
-
-opt_table_bool :: (L: *Lua.lua_State, table_idx: s32, key: string, default: bool) -> bool {
-    push_table_field(L, table_idx, key);
-    defer Lua.lua_pop(L, 1);
-    if Lua.lua_type(L, -1) == LUA_T_BOOLEAN return Lua.lua_toboolean(L, -1) != 0;
-    return default;
-}
-
-opt_table_string :: (L: *Lua.lua_State, table_idx: s32, key: string, default: string) -> string {
-    push_table_field(L, table_idx, key);
-    defer Lua.lua_pop(L, 1);
-    if Lua.lua_type(L, -1) == LUA_T_STRING return copy_string(Lua.to_string(L, -1),, temp);
-    return default;
-}
-
-// ============================================================
-// Window pool helpers (shared with main.jai & graphics_bindings.jai)
-// ============================================================
-
 window_get :: (id: s64) -> *CWindow {
     if id < 1 || id > g_windows.count return null;
     return g_windows[id - 1];
@@ -1499,21 +1428,6 @@ push_window_object :: (L: *Lua.lua_State, id: s64) {
     Lua.lua_pushlstring(L, WINDOW_MT_KEY.data, cast(u64) WINDOW_MT_KEY.count);
     Lua.lua_gettable(L, LUA_REGISTRYINDEX);
     Lua.lua_setmetatable(L, -2);
-}
-
-// ============================================================
-// Parsers
-// ============================================================
-
-parse_coord_system :: (name: string) -> Coord_System, bool {
-    if name == "pixels" return .PIXELS, true;
-    if name == "normalized" return .NORMALIZED, true;
-    return .PIXELS, false;
-}
-
-coord_system_name :: (coords: Coord_System) -> string {
-    if coords == .NORMALIZED return "normalized";
-    return "pixels";
 }
 
 parse_ewmh_type :: (name: string) -> EWMH_Window_Type, bool {
@@ -1693,10 +1607,6 @@ key_pair_other :: (sym: KeySym) -> KeySym {
     return NoSymbol;
 }
 
-// ============================================================
-// monitor.*
-// ============================================================
-
 push_monitor_table :: (L: *Lua.lua_State, m: Monitor, id: s64) {
     Lua.lua_createtable(L, 0, 9);
     Lua.lua_pushinteger(L, id);     Lua.set_field(L, -2, "id");
@@ -1744,10 +1654,6 @@ lua_monitor_get_primary :: (L: *Lua.lua_State) -> s32 #c_call {
     }
     return 1;
 }
-
-// ============================================================
-// Monitor resolution helpers
-// ============================================================
 
 Monitor_Rect :: struct {
     x, y, w, h: s64;
@@ -1900,10 +1806,6 @@ window_rect_from_opts :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool) -> W
     return .{ x, y, w, h }, true;
 }
 
-// ============================================================
-// window.* (module functions)
-// ============================================================
-
 // Creates the window for an already-resolved root-coordinate rectangle. Returns its id (0 on failure).
 create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y, w, h: s64) -> s64 {
     title := "window";
@@ -1957,7 +1859,6 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
     id := slot + 1;
     g_ever_had_window = true;
 
-    // Ensure a GL context is active immediately so init() can create Surface/buffer objects right away.
     if g_active_window_id == 0 {
         g_active_window_id = id;
         Simp.set_render_target(win.window, .LEFT_HANDED);
@@ -1967,7 +1868,6 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
     type_flags: EWMH_Window_Type;
 
     if has_opts {
-        // ewmh_type = "dock" or ewmh_type = { "dock", "utility" }
         push_table_field(L, opts_idx, "ewmh_type");
         et := Lua.lua_type(L, -1);
         flags: EWMH_Window_Type;
@@ -1997,7 +1897,6 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
         if flags != 0 set_ewmh_window_type(win, flags);
         type_flags = flags;
 
-        // wm_class = { "res_name", "res_class" }
         push_table_field(L, opts_idx, "wm_class");
         if Lua.lua_type(L, -1) == LUA_T_TABLE {
             tbl_idx := Lua.lua_gettop(L);
@@ -2015,7 +1914,6 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
         }
         Lua.lua_pop(L, 1);
 
-        // strut = { edge = "top", thickness = 32, start = 0, stop = -1 }
         push_table_field(L, opts_idx, "strut");
         if Lua.lua_type(L, -1) == LUA_T_TABLE {
             tbl_idx := Lua.lua_gettop(L);
@@ -2242,10 +2140,6 @@ lua_window_quit :: (L: *Lua.lua_State) -> s32 #c_call {
     }
     return 0;
 }
-
-// ============================================================
-// Window object methods (win:*)
-// ============================================================
 
 // win:is_open() -> bool
 lua_win_is_open :: (L: *Lua.lua_State) -> s32 #c_call {
@@ -2826,11 +2720,7 @@ lua_win_get_occluding_rects :: (L: *Lua.lua_State) -> s32 #c_call {
     return 1;
 }
 
-// ============================================================
-// Shared input helpers (used by both win:* methods and mouse.*/key.*)
-// ============================================================
-
-push_mouse_pos :: (L: *Lua.lua_State, win: *CWindow) -> s32 {
+lua_push_mouse_pos :: (L: *Lua.lua_State, win: *CWindow) -> s32 {
     if win {
         Lua.lua_pushinteger(L, win.mouse_x);
         Lua.lua_pushinteger(L, win.mouse_y);
@@ -2841,7 +2731,7 @@ push_mouse_pos :: (L: *Lua.lua_State, win: *CWindow) -> s32 {
     return 2;
 }
 
-push_mouse_pos_norm :: (L: *Lua.lua_State, win: *CWindow) -> s32 {
+lua_push_mouse_pos_norm :: (L: *Lua.lua_State, win: *CWindow) -> s32 {
     if win && win.width > 0 && win.height > 0 {
         Lua.lua_pushnumber(L, cast(float64) win.mouse_x / cast(float64) win.width);
         Lua.lua_pushnumber(L, cast(float64) win.mouse_y / cast(float64) win.height);
@@ -2852,7 +2742,7 @@ push_mouse_pos_norm :: (L: *Lua.lua_State, win: *CWindow) -> s32 {
     return 2;
 }
 
-push_mouse_flag :: (L: *Lua.lua_State, win: *CWindow, arg_idx: s32, kind: enum { DOWN; PRESSED; RELEASED; }) -> s32 {
+lua_push_mouse_flag :: (L: *Lua.lua_State, win: *CWindow, arg_idx: s32, kind: enum { DOWN; PRESSED; RELEASED; }) -> s32 {
     btn, ok := parse_mouse_button(Lua.opt_string(L, arg_idx, "left"));
     val := false;
     if win && ok {
@@ -2887,7 +2777,7 @@ push_key_flag :: (L: *Lua.lua_State, win: *CWindow, arg_idx: s32, kind: enum { D
     return 1;
 }
 
-push_text_input :: (L: *Lua.lua_State, win: *CWindow) -> s32 {
+lua_push_text_input :: (L: *Lua.lua_State, win: *CWindow) -> s32 {
     if !win || win.text_input.count == 0 {
         Lua.lua_pushlstring(L, "", 0);
         return 1;
@@ -2897,17 +2787,17 @@ push_text_input :: (L: *Lua.lua_State, win: *CWindow) -> s32 {
 }
 
 // Per-window input methods
-lua_win_get_mouse_pos     :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_mouse_pos(L, win); } }
-lua_win_get_mouse_pos_norm :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_mouse_pos_norm(L, win); } }
-lua_win_is_mouse_down     :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_mouse_flag(L, win, 2, .DOWN); } }
-lua_win_is_mouse_pressed  :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_mouse_flag(L, win, 2, .PRESSED); } }
-lua_win_is_mouse_released :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_mouse_flag(L, win, 2, .RELEASED); } }
+lua_win_get_mouse_pos     :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return lua_push_mouse_pos(L, win); } }
+lua_win_get_mouse_pos_norm :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return lua_push_mouse_pos_norm(L, win); } }
+lua_win_is_mouse_down     :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return lua_push_mouse_flag(L, win, 2, .DOWN); } }
+lua_win_is_mouse_pressed  :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return lua_push_mouse_flag(L, win, 2, .PRESSED); } }
+lua_win_is_mouse_released :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return lua_push_mouse_flag(L, win, 2, .RELEASED); } }
 lua_win_get_mouse_wheel   :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); Lua.lua_pushinteger(L, ifx win then win.wheel_delta else 0); return 1; } }
 lua_win_is_key_down       :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_key_flag(L, win, 2, .DOWN); } }
 lua_win_is_key_pressed    :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_key_flag(L, win, 2, .PRESSED); } }
 lua_win_is_key_released   :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_key_flag(L, win, 2, .RELEASED); } }
 lua_win_is_key_repeated   :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_key_flag(L, win, 2, .REPEATED); } }
-lua_win_get_text          :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return push_text_input(L, win); } }
+lua_win_get_text          :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); return lua_push_text_input(L, win); } }
 lua_win_is_hovered        :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); Lua.push_bool(L, win != null && win.hovered); return 1; } }
 
 // win:has_mod("shift", "ctrl", ...) -> true when all named modifiers are currently held
@@ -2938,7 +2828,7 @@ lua_win_has_mod :: (L: *Lua.lua_State) -> s32 #c_call {
 }
 
 // Convenience globals mouse.* / key.* (read from the focused window, else active window)
-lua_mouse_get_pos     :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return push_mouse_pos(L, window_get_focused_or_active()); } }
+lua_mouse_get_pos     :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return lua_push_mouse_pos(L, window_get_focused_or_active()); } }
 lua_mouse_get_global_pos :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         x, y := get_pointer_global_pos(ensure_x_display());
@@ -2947,19 +2837,15 @@ lua_mouse_get_global_pos :: (L: *Lua.lua_State) -> s32 #c_call {
     }
     return 2;
 }
-lua_mouse_is_down     :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return push_mouse_flag(L, window_get_focused_or_active(), 1, .DOWN); } }
-lua_mouse_is_pressed  :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return push_mouse_flag(L, window_get_focused_or_active(), 1, .PRESSED); } }
-lua_mouse_is_released :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return push_mouse_flag(L, window_get_focused_or_active(), 1, .RELEASED); } }
+lua_mouse_is_down     :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return lua_push_mouse_flag(L, window_get_focused_or_active(), 1, .DOWN); } }
+lua_mouse_is_pressed  :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return lua_push_mouse_flag(L, window_get_focused_or_active(), 1, .PRESSED); } }
+lua_mouse_is_released :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return lua_push_mouse_flag(L, window_get_focused_or_active(), 1, .RELEASED); } }
 lua_mouse_get_wheel   :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win := window_get_focused_or_active(); Lua.lua_pushinteger(L, ifx win then win.wheel_delta else 0); return 1; } }
 lua_key_is_down       :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return push_key_flag(L, window_get_focused_or_active(), 1, .DOWN); } }
 lua_key_is_pressed    :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return push_key_flag(L, window_get_focused_or_active(), 1, .PRESSED); } }
 lua_key_is_released   :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return push_key_flag(L, window_get_focused_or_active(), 1, .RELEASED); } }
 lua_key_is_repeated   :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return push_key_flag(L, window_get_focused_or_active(), 1, .REPEATED); } }
-lua_key_get_text      :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return push_text_input(L, window_get_focused_or_active()); } }
-
-// ============================================================
-// clipboard.*
-// ============================================================
+lua_key_get_text      :: (L: *Lua.lua_State) -> s32 #c_call { push_context { return lua_push_text_input(L, window_get_focused_or_active()); } }
 
 // clipboard.get() -> string
 lua_clipboard_get :: (L: *Lua.lua_State) -> s32 #c_call {
@@ -2979,10 +2865,6 @@ lua_clipboard_set :: (L: *Lua.lua_State) -> s32 #c_call {
     }
     return 0;
 }
-
-// ============================================================
-// Registration
-// ============================================================
 
 register_window_metatable :: (L: *Lua.lua_State) {
     methods := Lua_Reg.[
