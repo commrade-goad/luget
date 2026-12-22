@@ -1,25 +1,23 @@
 g_animating:     bool = true;
-g_redraw:        bool = true;   // draw once more, whatever the mode
-g_wake_at:       float64 = -1;  // a frame was asked for at this time (window.wake_in)
-g_monitors_changed: bool;       // set by the X event loop, handed to the script by main
-
-// ============================================================
-// inotify: watch directories, not files, because editors save by renaming over the file
-// ============================================================
+g_redraw:        bool = true;
+g_wake_at:       float64 = -1;
+g_monitors_changed: bool;
 
 g_watch_fd: s32 = -1;
 
-Watched_File :: struct { wd: s32; name: string; }
+Watched_File :: struct {
+    wd: s32;
+    name: string;
+}
+
 g_watched_files: [..] Watched_File;
 
 watch_init :: () {
     g_watch_fd = inotify_init1(O_NONBLOCK | O_CLOEXEC);
 }
 
-// Whether files are watched at all. Without inotify the loop falls back to looking every so often.
 watch_available :: () -> bool { return g_watch_fd >= 0; }
 
-// Watches the directory of `path` for that file. Adding a file twice is harmless.
 watch_path :: (path: string) {
     if g_watch_fd < 0 || !path.count return;
     slash := find_index_from_right(path, #char "/");
@@ -32,7 +30,6 @@ watch_path :: (path: string) {
     array_add(*g_watched_files, .{wd, copy_string(name)});
 }
 
-// True if one of the watched files may have changed. Editor swap, lock and backup files do not count.
 watch_changed :: () -> bool {
     changed := false;
     buffer: [4096] u8 #align 8;
@@ -50,20 +47,6 @@ watch_changed :: () -> bool {
     }
     return changed;
 }
-
-// ============================================================
-// loop.watch_fd(fd, fn, mode?) / loop.unwatch_fd(fd): wake up for a descriptor
-// ============================================================
-//
-//   loop.watch_fd(fd, function(fd, readable, writable, closed) ... end)   -- mode "r" (default), "w" or "rw"
-//   loop.unwatch_fd(fd)
-//
-// The callback runs between frames, on the script's thread, when poll(2) says the descriptor is ready
-// (level triggered: drain it, or it fires again). It does not force a frame; call window.request_redraw()
-// if it changed what is on screen. Watching an fd that is already watched replaces its callback, so a
-// script that registers at load time does not pile up callbacks when it is reloaded. `closed` is true on
-// hang-up or error: that is the last call, the watch is dropped after it (as it is after a callback
-// error, which is shown as the error banner, and when the fd was closed without unwatching).
 
 Fd_Watch :: struct {
     fd:     s32;
@@ -90,8 +73,6 @@ fd_watches_collect :: (fds: *[..] pollfd) {
     for g_fd_watches array_add(fds, .{fd = it.fd, events = it.events});
 }
 
-// How many descriptors are watched. The loop sleeps in poll(2) on them too; this looks at which are ready
-// and runs the callbacks. True if one ran.
 fd_watches_pump :: () -> bool {
     if !g_fd_watches.count || !g_fd_watch_L return false;
     L := g_fd_watch_L;
@@ -106,8 +87,8 @@ fd_watches_pump :: () -> bool {
         revents := it.revents;
         if !revents continue;
         index := fd_watch_find(it.fd);
-        if index < 0 continue; // a callback before this one removed it
-        if revents & POLLNVAL { fd_watch_remove(index); continue; } // closed behind our back
+        if index < 0 continue;
+        if revents & POLLNVAL { fd_watch_remove(index); continue; } // invalid... maybe closed
 
         readable := (revents & (POLLIN | POLLPRI)) != 0;
         writable := (revents & POLLOUT) != 0;
@@ -131,12 +112,6 @@ fd_watches_pump :: () -> bool {
     return ran;
 }
 
-// ============================================================
-// poll(2)
-// ============================================================
-
-// Sleeps until something happens or `seconds` pass (0 or less: do not sleep). Returns at once if
-// X already has events waiting.
 loop_wait :: (seconds: float64, windows_exist: bool) {
     display := x_global_display;
     if display && windows_exist {
@@ -155,23 +130,15 @@ loop_wait :: (seconds: float64, windows_exist: bool) {
     poll(fds.data, cast(u64) fds.count, cast(s32) (seconds * 1000) + 1);
 }
 
-// The longest the loop may sleep with nothing to do: `idle` seconds when something may be waiting
-// (a window that is not open yet, say), bounded by timers the script and the job queue asked for.
 loop_timeout :: (now: float64, next_frame: float64, fallback_poll: bool) -> float64 {
     timeout: float64 = 3600.0;
-    // A frame is due at `next_frame`, never earlier: an event that asks for one only moves the loop
-    // to that time, so a burst of pointer motion costs one frame per period, not one per event.
     if g_animating || g_redraw timeout = next_frame - now;
     if g_wake_at >= 0 timeout = min(timeout, g_wake_at - now);
     job_wake := jobs_next_wake();
     if job_wake >= 0 timeout = min(timeout, job_wake - now);
-    if fallback_poll timeout = min(timeout, RELOAD_POLL_SECONDS); // no inotify
+    if fallback_poll timeout = min(timeout, RELOAD_POLL_SECONDS);
     return max(timeout, 0);
 }
-
-// ============================================================
-// Lua: window.animate / window.is_animating / window.request_redraw / window.wake_in
-// ============================================================
 
 lua_window_animate :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {

@@ -1,37 +1,8 @@
-// Images, textured and shader rectangles, sampler settings, and the clip stack.
-//
-//   local img, w, h = image.load("wall.png", { filter = "linear", wrap = "clamp" })   -- nil, message on failure
-//   local img = image.from_rgba(w, h, bytes)         -- straight (not premultiplied) RGBA8, w * h * 4 bytes
-//   image.size(img) -> w, h
-//   image.destroy(img)
-//   draw.image(img, x, y [, w, h [, tint]] [, { src = {x, y, w, h}, flip_x = false, flip_y = false }])
-//   draw.shader_rect(x, y, w, h [, tint])            -- the active shader over a rectangle, no buffer needed
-//
-//   image.set_filter(img, "nearest" | "linear" [, mag_mode])        buffer.set_filter(buf, ...)
-//   image.set_wrap(img, "clamp" | "repeat" | "mirror" [, t_mode])   buffer.set_wrap(buf, ...)
-//
-//   draw.push_clip(x, y, w, h)  ...  draw.pop_clip()  -- nested clips intersect; scoped to a target
-//
-//   shader.set_texture(sh, "name", img_or_buffer [, slot])  -- images and buffers both work
-//
-// What a texture is, here: every texture the engine hands to a shader, images and buffers alike, holds
-// **premultiplied** RGBA8 and has its **top row at v = 1**, so `texture(tex, uv)` with the `texture_uv` of
-// a quad shows it upright whatever it is. (A render target is stored that way by OpenGL; an image is
-// flipped and premultiplied once when it is loaded. Premultiplied is what makes bilinear scaling not
-// leave dark fringes around transparent edges.) The prelude's `unpremultiply(vec4)` gives straight
-// colour back, and the default shader already does that.
-//
-// Shaders also get `rect_size` (the size in pixels of the quad being drawn) and `rect_pos()` (the pixel
-// inside it, from its top-left), set for draw.image, draw.shader_rect and buffer.draw, so a rounded
-// rectangle or a border is a few lines of GLSL:
-//     float d = length(max(abs(rect_pos() - rect_size * 0.5) - (rect_size * 0.5 - 12.0), 0.0)) - 12.0;
-//     result = vertex_color * (1.0 - smoothstep(-1.0, 1.0, d));
-
-// ============================================================
-// Sampler state
-// ============================================================
-
-Wrap_Mode :: enum u8 { CLAMP; REPEAT; MIRROR; }
+Wrap_Mode :: enum u8 {
+    CLAMP;
+    REPEAT;
+    MIRROR;
+}
 
 Sampler :: struct {
     linear_min: bool = true;
@@ -64,7 +35,7 @@ parse_wrap :: (name: string, fallback: Wrap_Mode) -> Wrap_Mode {
 }
 
 // set_filter(handle, "nearest"|"linear" [, mag])  (minification first; magnification defaults to the same)
-sampler_set_filter_from_lua :: (L: *Lua.lua_State, s: *Sampler) {
+lua_sampler_set_filter_from_lua :: (L: *Lua.lua_State, s: *Sampler) {
     min_name := Lua.check_string(L, 2);
     mag_name := ifx Lua.lua_type(L, 3) == LUA_T_STRING then Lua.to_string(L, 3) else min_name;
     s.linear_min = min_name != "nearest";
@@ -72,16 +43,12 @@ sampler_set_filter_from_lua :: (L: *Lua.lua_State, s: *Sampler) {
 }
 
 // set_wrap(handle, "clamp"|"repeat"|"mirror" [, t])  (S axis first; T defaults to the same)
-sampler_set_wrap_from_lua :: (L: *Lua.lua_State, s: *Sampler) {
+lua_sampler_set_wrap_from_lua :: (L: *Lua.lua_State, s: *Sampler) {
     s_name := Lua.check_string(L, 2);
     t_name := ifx Lua.lua_type(L, 3) == LUA_T_STRING then Lua.to_string(L, 3) else s_name;
     s.wrap_s = parse_wrap(s_name, s.wrap_s);
     s.wrap_t = parse_wrap(t_name, s.wrap_t);
 }
-
-// ============================================================
-// Images
-// ============================================================
 
 IMAGE_BASE :: 1 << 20; // image handles start here, buffer handles at 1, so one number says which it is
 
@@ -136,7 +103,6 @@ image_register :: (img: *Image) -> s64 {
     return IMAGE_BASE + g_images.count;
 }
 
-// Fills `img` from decoded pixels with 1 to 4 channels: premultiplied, flipped so the top row is last.
 image_fill :: (img: *Image, src: *u8, stride: s64, channels: int, straight_alpha: bool) {
     for y: 0..img.h - 1 {
         row := src + y * stride;
@@ -157,7 +123,8 @@ image_fill :: (img: *Image, src: *u8, stride: s64, channels: int, straight_alpha
     }
 }
 
-image_options :: (L: *Lua.lua_State, index: s32, img: *Image) {
+// Internal use
+lua_image_options :: (L: *Lua.lua_State, index: s32, img: *Image) {
     if Lua.lua_type(L, index) != LUA_T_TABLE return;
     filter := opt_table_string(L, index, "filter", "linear");
     img.sampler.linear_min = filter != "nearest";
@@ -192,7 +159,7 @@ lua_image_load :: (L: *Lua.lua_State) -> s32 #c_call {
 
         img := image_new(bitmap.width, bitmap.height);
         image_fill(img, bitmap.data.data, bitmap.stride, channels, true);
-        image_options(L, 2, img);
+        lua_image_options(L, 2, img);
         Lua.lua_pushinteger(L, image_register(img));
         Lua.lua_pushinteger(L, img.w);
         Lua.lua_pushinteger(L, img.h);
@@ -214,7 +181,7 @@ lua_image_from_rgba :: (L: *Lua.lua_State) -> s32 #c_call {
         }
         img := image_new(w, h);
         image_fill(img, cast(*u8) data, w * 4, 4, true);
-        image_options(L, 4, img);
+        lua_image_options(L, 4, img);
         Lua.lua_pushinteger(L, image_register(img));
     }
     return 1;
@@ -252,7 +219,7 @@ lua_image_set_filter :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         img := image_get(cast(s64) Lua.luaL_checkinteger(L, 1));
         if img {
-            sampler_set_filter_from_lua(L, *img.sampler);
+            lua_sampler_set_filter_from_lua(L, *img.sampler);
             if img.uploaded && window_has_active() sampler_apply(img.texture.gl_handle, img.sampler);
         }
     }
@@ -263,7 +230,7 @@ lua_image_set_wrap :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         img := image_get(cast(s64) Lua.luaL_checkinteger(L, 1));
         if img {
-            sampler_set_wrap_from_lua(L, *img.sampler);
+            lua_sampler_set_wrap_from_lua(L, *img.sampler);
             if img.uploaded && window_has_active() sampler_apply(img.texture.gl_handle, img.sampler);
         }
     }
@@ -282,7 +249,6 @@ images_shutdown :: () {
     g_white = .{};
 }
 
-// The GL texture behind a handle that is a buffer or an image, or 0.
 texture_gl_handle :: (handle: s64) -> u32 {
     if handle >= IMAGE_BASE {
         img := image_get(handle);
@@ -293,10 +259,6 @@ texture_gl_handle :: (handle: s64) -> u32 {
     buf := buffer_get(handle);
     return ifx buf then buf.texture.gl_handle else 0;
 }
-
-// ============================================================
-// Textured quads
-// ============================================================
 
 g_white: Simp.Texture; // 1x1, so a shader that samples diffuse_texture gets white where there is no image
 
@@ -334,7 +296,7 @@ draw_textured_quad :: (texture: *Simp.Texture, x: float, y: float, w: float, h: 
     if entry.rect_size_loc >= 0 Simp.immediate_flush();
 }
 
-table_number_at :: (L: *Lua.lua_State, table: s32, index: s32, fallback: float) -> float {
+lua_table_number_at :: (L: *Lua.lua_State, table: s32, index: s32, fallback: float) -> float {
     Lua.lua_rawgeti(L, table, index);
     defer Lua.lua_pop(L, 1);
     if Lua.lua_type(L, -1) != LUA_T_NUMBER return fallback;
@@ -366,10 +328,10 @@ lua_draw_image :: (L: *Lua.lua_State) -> s32 #c_call {
             flip_y = opt_table_bool(L, opts_at, "flip_y", false);
             push_table_field(L, opts_at, "src");
             if Lua.lua_type(L, -1) == LUA_T_TABLE {
-                sx = table_number_at(L, -1, 1, sx);
-                sy = table_number_at(L, -1, 2, sy);
-                sw = table_number_at(L, -1, 3, sw);
-                sh = table_number_at(L, -1, 4, sh);
+                sx = lua_table_number_at(L, -1, 1, sx);
+                sy = lua_table_number_at(L, -1, 2, sy);
+                sw = lua_table_number_at(L, -1, 3, sw);
+                sh = lua_table_number_at(L, -1, 4, sh);
             }
             Lua.lua_pop(L, 1);
         }
@@ -416,13 +378,6 @@ lua_draw_shader_rect :: (L: *Lua.lua_State) -> s32 #c_call {
     }
     return 0;
 }
-
-// ============================================================
-// Clip stack
-// ============================================================
-// Each entry is already intersected with the ones below it. Coordinates are those of draw.* in the
-// current target. A target has its own stack: buffer.begin starts an empty one, buffer.finish brings
-// back the one it interrupted, and a new frame starts with none.
 
 Clip_Rect :: struct { x0, y0, x1, y1: s32; }
 
@@ -513,10 +468,6 @@ lua_draw_clip_depth :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context { Lua.lua_pushinteger(L, g_clip.count); }
     return 1;
 }
-
-// ============================================================
-// Registration
-// ============================================================
 
 image_bindings_register :: (L: *Lua.lua_State) {
     register_module(L, "image", .[

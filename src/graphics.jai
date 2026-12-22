@@ -621,7 +621,7 @@ lua_buffer_set_filter :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         buf := buffer_get(cast(s64) Lua.luaL_checkinteger(L, 1));
         if buf {
-            sampler_set_filter_from_lua(L, *buf.sampler);
+            lua_sampler_set_filter_from_lua(L, *buf.sampler);
             if window_has_active() sampler_apply(buf.texture.gl_handle, buf.sampler);
         }
     }
@@ -632,7 +632,7 @@ lua_buffer_set_wrap :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         buf := buffer_get(cast(s64) Lua.luaL_checkinteger(L, 1));
         if buf {
-            sampler_set_wrap_from_lua(L, *buf.sampler);
+            lua_sampler_set_wrap_from_lua(L, *buf.sampler);
             if window_has_active() sampler_apply(buf.texture.gl_handle, buf.sampler);
         }
     }

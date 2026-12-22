@@ -1,40 +1,23 @@
-// proc.exec: commands that run in the background, so a slow program never stalls a frame.
-//
-//   proc.exec("pactl get-sink-volume @DEFAULT_SINK@", function(out, code, reason, err) ... end)
-//   proc.exec({ "brightnessctl", "set", "40%" }, { timeout = 5, queue = "brightness" }, function(out, code) end)
-//   local id = proc.exec("sleep 100", { timeout = 0 })   -- timeout 0: no limit
-//   proc.cancel(id)                                       -- kills it; its callback does not run
-//   proc.pending()                                        -- running + waiting
-//   local pid = proc.spawn("mpv ~/video.mkv")              -- detached: no callback, outlives us
-//
-// A string goes to `/bin/sh -c`; a table of strings starts that program directly, no shell.
-// Options: timeout (seconds, default 10), cwd (working directory for the command), queue (jobs with
-// the same name run one after another, in order), max_output (bytes of stdout and of stderr kept,
-// default 1 MiB).
-// At most 8 commands run at once; the others wait their turn in the queue.
-// The callback gets stdout, the exit code, a reason ("timeout", "signal", "failed" or nil) and
-// stderr. It runs on the script's thread between frames and asks for a redraw.
-
-MAX_RUNNING   :: 8;
-JOB_POLL      :: 0.05; // the exit of a child that closed its pipes is found by looking
+MAX_RUNNING        :: 8;
+JOB_POLL           :: 0.05;
 DEFAULT_MAX_OUTPUT :: 1024 * 1024;
 
 Job :: struct {
-    id:       s64;
-    L:        *Lua.lua_State; // null once cancelled
-    ref:      s32 = LUA_NOREF_JOB;
-    args:     [] string;      // owned
-    queue:    string;         // owned, "" = none
-    cwd:      string;         // owned, "" = inherit
-    timeout:  float64;
+    id:         s64;
+    L:          *Lua.lua_State;
+    ref:        s32 = LUA_NOREF_JOB;
+    args:       [] string;
+    queue:      string; // "" = none
+    cwd:        string; // "" = inherit
+    timeout:    float64;
     max_output: int;
-    deadline: float64;
-    timed_out: bool;
-    started:  bool;           // the process exists
-    running:  bool;
-    process:  Process;        // must not move while running, hence heap allocated
-    output:   [..] u8;
-    errout:   [..] u8;
+    deadline:   float64;
+    timed_out:  bool;
+    started:    bool;
+    running:    bool;
+    process:    Process;
+    output:     [..] u8;
+    errout:     [..] u8;
 }
 
 LUA_NOREF_JOB :: -2;
@@ -42,10 +25,8 @@ LUA_NOREF_JOB :: -2;
 g_jobs:        [..] *Job;
 g_job_counter: s64;
 
-// A process started with proc.spawn: detached, no output capture, no callback. It is only kept
-// around so the loop can reap it when it exits.
 Spawn :: struct {
-    process: Process; // must not move, hence heap allocated
+    process: Process;
     pid:     s64;
 }
 
@@ -63,12 +44,10 @@ job_destroy :: (job: *Job) {
     free(job);
 }
 
-// Can this waiting job start now?
 job_may_start :: (job: *Job, running: int) -> bool {
     if running >= MAX_RUNNING return false;
     if job.queue.count {
         for g_jobs if it != job && it.running && it.queue == job.queue return false;
-        // An earlier job of the same queue that has not started yet goes first.
         for g_jobs { if it == job break; if !it.running && it.queue == job.queue return false; }
     }
     return true;
@@ -134,7 +113,6 @@ jobs_collect_fds :: (fds: *[..] pollfd) {
     }
 }
 
-// Reaps detached children that have exited. Their exit does not need a redraw.
 spawn_pump :: () {
     for < g_spawns {
         ok, result := get_process_result(*it.process, 0);
@@ -145,7 +123,6 @@ spawn_pump :: () {
     }
 }
 
-// Starts what may start, enforces timeouts, reads output and delivers results. True if a callback ran.
 jobs_pump :: (now: float64) -> bool {
     changed := false;
     spawn_pump();
@@ -181,15 +158,12 @@ jobs_next_wake :: () -> float64 {
     running := 0;
     for g_jobs if it.running running += 1;
     for g_jobs {
-        // Waiting behind another job: that one finishing wakes the loop. Only one that can start now is a reason to wake.
         if !it.running { if job_may_start(it, running) wake = now; continue; }
         if !it.started { wake = now; continue; } // failed to launch: report it
         w := it.deadline;
         if it.process.output.eof && it.process.error.eof w = min(w, now + JOB_POLL);
         if wake < 0 || w < wake wake = w;
     }
-    // Spawned children are reaped on the next wake-up; they are detached and do not wake the
-    // loop just for their exit (an idle script stays idle while they run).
     return wake;
 }
 
@@ -199,8 +173,6 @@ jobs_shutdown :: () {
         job_destroy(it);
     }
     array_reset(*g_jobs);
-    // Detached children outlive us; only release the ones that already finished. The rest are
-    // released by the OS when this process exits (deinit would wait for them).
     for g_spawns {
         ok, result := get_process_result(*it.process, 0);
         if ok && (result.type == .EXITED || result.type == .SIGNALED) deinit(*it.process);
