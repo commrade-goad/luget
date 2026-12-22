@@ -326,7 +326,26 @@ parse_keysym :: (name: string) -> KeySym {
         case "f21"; return XK_F21; case "f22"; return XK_F22;
         case "f23"; return XK_F23; case "f24"; return XK_F24;
     }
+    // XLookupKeysym(.., 0) always reports the unshifted keysym, so "A" has to mean `a`.
+    if name.count == 1 && name[0] >= #char "A" && name[0] <= #char "Z" return XStringToKeysym(temp_c_string(lower));
     return XStringToKeysym(temp_c_string(name));
+}
+
+is_bare_modifier_name :: (name: string) -> bool {
+    lower := to_lower_copy(name,, temp);
+    return lower == "shift" || lower == "ctrl" || lower == "control" || lower == "alt" ||
+           lower == "meta" || lower == "super" || lower == "win" || lower == "windows" ||
+           lower == "cmd" || lower == "command";
+}
+
+// "shift", "ctrl", "alt", "super" name both keys of the pair.
+key_pair_other :: (sym: KeySym) -> KeySym {
+    if sym == XK_Shift_L   return XK_Shift_R;
+    if sym == XK_Control_L return XK_Control_R;
+    if sym == XK_Alt_L     return XK_Alt_R;
+    if sym == XK_Meta_L    return XK_Meta_R;
+    if sym == XK_Super_L   return XK_Super_R;
+    return NoSymbol;
 }
 
 // ============================================================
@@ -898,7 +917,7 @@ lua_win_set_input_rects :: (L: *Lua.lua_State) -> s32 #c_call {
         if !win return 0;
 
         t := Lua.lua_type(L, 2);
-        if t == LUA_T_NIL || t == 0 {
+        if t <= 0 { // nil, or no argument at all
             Lua.push_bool(L, set_window_input_enabled(win, true));
             return 1;
         }
@@ -1440,11 +1459,17 @@ push_key_flag :: (L: *Lua.lua_State, win: *CWindow, arg_idx: s32, kind: enum { D
     sym := parse_keysym(Lua.check_string(L, arg_idx));
     val := false;
     if win && sym != NoSymbol {
-        if kind == {
-            case .DOWN;     val = array_find(win.keys_down, sym);
-            case .PRESSED;  val = array_find(win.keys_pressed, sym);
-            case .RELEASED; val = array_find(win.keys_released, sym);
-            case .REPEATED; val = array_find(win.keys_repeat, sym);
+        other := key_pair_other(sym);
+        // Bare "shift" etc. is the left key in parse_keysym; accept the right one as well.
+        name_is_bare := other != NoSymbol && is_bare_modifier_name(Lua.check_string(L, arg_idx));
+        for candidate: KeySym.[sym, ifx name_is_bare then other else NoSymbol] {
+            if candidate == NoSymbol continue;
+            if kind == {
+                case .DOWN;     val ||= array_find(win.keys_down, candidate);
+                case .PRESSED;  val ||= array_find(win.keys_pressed, candidate);
+                case .RELEASED; val ||= array_find(win.keys_released, candidate);
+                case .REPEATED; val ||= array_find(win.keys_repeat, candidate);
+            }
         }
     }
     Lua.push_bool(L, val);

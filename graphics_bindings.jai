@@ -250,6 +250,61 @@ lua_draw_rect :: (L: *Lua.lua_State) -> s32 #c_call {
     return 0;
 }
 
+// draw.rect_outline(x, y, w, h, thickness, r, g, b, a): four quads inside the box edge
+lua_draw_rect_outline :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        x := cast(float) Lua.luaL_checknumber(L, 1);
+        y := cast(float) Lua.luaL_checknumber(L, 2);
+        w := cast(float) Lua.luaL_checknumber(L, 3);
+        h := cast(float) Lua.luaL_checknumber(L, 4);
+        t := cast(float) Lua.luaL_checknumber(L, 5);
+        c := draw_color(L, 6);
+
+        t = min(max(t, 0), min(w, h) * 0.5);
+        if t > 0 {
+            Simp.set_shader_for_color(true);
+            Simp.immediate_quad(x,         y,         x + w,     y + t,     c);   // top
+            Simp.immediate_quad(x,         y + h - t, x + w,     y + h,     c);   // bottom
+            Simp.immediate_quad(x,         y + t,     x + t,     y + h - t, c);   // left
+            Simp.immediate_quad(x + w - t, y + t,     x + w,     y + h - t, c);   // right
+        }
+    }
+    return 0;
+}
+
+// draw.circle_outline(cx, cy, radius, thickness, r, g, b, a, segments?): a ring inside the radius
+lua_draw_circle_outline :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        cx     := cast(float) Lua.luaL_checknumber(L, 1);
+        cy     := cast(float) Lua.luaL_checknumber(L, 2);
+        radius := cast(float) Lua.luaL_checknumber(L, 3);
+        t      := cast(float) Lua.luaL_checknumber(L, 4);
+        c      := draw_color(L, 5);
+
+        auto := clamp(cast(s32) (radius * 1.5), 16, 128);
+        segments := cast(s32) Lua.luaL_optinteger(L, 9, auto);
+        if segments < 3 segments = 3;
+        t = min(max(t, 0), radius);
+        inner := radius - t;
+
+        if t > 0 {
+            Simp.set_shader_for_color(true);
+            step := TAU / cast(float) segments;
+            for i: 0..segments - 1 {
+                a0 := step * cast(float) i;
+                a1 := step * cast(float) (i + 1);
+                o0 := Vector3.{ cx + cos(a0) * radius, cy + sin(a0) * radius, 0 };
+                o1 := Vector3.{ cx + cos(a1) * radius, cy + sin(a1) * radius, 0 };
+                i0 := Vector3.{ cx + cos(a0) * inner,  cy + sin(a0) * inner,  0 };
+                i1 := Vector3.{ cx + cos(a1) * inner,  cy + sin(a1) * inner,  0 };
+                Simp.immediate_triangle(o0, o1, i0, c, c, c);
+                Simp.immediate_triangle(o1, i1, i0, c, c, c);
+            }
+        }
+    }
+    return 0;
+}
+
 // draw.circle(cx, cy, radius, r, g, b, a, segments?)
 lua_draw_circle :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
@@ -869,6 +924,8 @@ graphics_bindings_register :: (L: *Lua.lua_State) {
     register_module(L, "draw", .[
         .{ "rect",   lua_draw_rect },
         .{ "circle", lua_draw_circle },
+        .{ "rect_outline",   lua_draw_rect_outline },
+        .{ "circle_outline", lua_draw_circle_outline },
         .{ "line",   lua_draw_line },
         .{ "text",         lua_draw_text },
         .{ "text_wrapped", lua_draw_text_wrapped },

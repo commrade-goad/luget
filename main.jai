@@ -87,6 +87,8 @@ clear_lua_package_loaded :: (L: *Lua.lua_State, name: string) {
 }
 
 script_report_error :: (script: *Script, where: string, err: string) {
+    error_set(where, err);
+    g_call_failed = true;
     if script.error_shown return;
     script.error_shown = true;
     log_error("Lua error in %: %\n", where, err);
@@ -137,6 +139,7 @@ script_load :: (L: *Lua.lua_State, script: *Script) -> bool {
     }
 
     script.error_shown = false;
+    error_clear();
     return true;
 }
 
@@ -298,6 +301,7 @@ main :: () {
         if g_wake_at >= 0 && now >= g_wake_at { g_wake_at = -1; g_redraw = true; }
 
         // Exit once the script has opened at least one window and all of them have closed.
+        if g_error_text.count && !g_ever_had_window && !g_error_window_id error_window_create(L);
         if g_ever_had_window && !window_any_open() break;
 
         interval: float64 = ifx g_target_fps > 0 then 1.0 / cast(float64) g_target_fps else 0.0;
@@ -316,8 +320,11 @@ main :: () {
             // A script that stops animating inside update() still gets this frame.
             g_redraw = false;
             for live_windows it.dirty = false;
+            g_call_failed = false;
             if !script_call(L, *script, "render") script_call(L, *script, "draw");
-            graphics_end_frame();
+            if g_call_failed error_finish_frame();
+            else graphics_end_frame();
+            if g_error_window_id error_window_draw();
             next_frame = max(next_frame + interval, now); // steady rate, no catching up after a long frame
             if next_frame > now + interval next_frame = now + interval;
         }
@@ -351,4 +358,5 @@ Lua :: #import "luajit";
 #load "loop.jai";
 #load "jobs.jai";
 #load "text_edit.jai";
+#load "errors.jai";
 

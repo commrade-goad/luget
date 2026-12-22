@@ -52,6 +52,7 @@ CWindow :: struct {
     occluding_rects: [..] Rect;
     stacking_dirty:  bool;
 
+    drawing:         bool;   // begin_drawing() was called and end_drawing() has not been yet
     dirty:           bool;   // needs a frame: an Expose, input, a resize. Cleared when it is drawn.
 };
 
@@ -163,9 +164,34 @@ ensure_xshape_loaded :: (display: *Display) -> bool {
     return g_xshape_available;
 }
 
+// Xlib's default error handler prints and exits the whole process. That is wrong for a desktop
+// shell: asking about a client that died a moment ago (BadWindow), focusing a window that
+// is not viewable (BadMatch) or naming a stale atom (BadAtom) are ordinary races. Log and go on.
+x_error_handler :: (display: *Display, event: *XErrorEvent) -> s32 #c_call {
+    push_context {
+        buffer: [128] u8;
+        XGetErrorText(display, cast(s32) event.error_code, buffer.data, 128);
+        log_error("X error: % (request %.%, resource 0x%)\n", to_string(buffer.data),
+                  event.request_code, event.minor_code, FormatInt.{value = cast(s64) event.resourceid, base = 16});
+    }
+    return 0;
+}
+
+XkbSetDetectableAutoRepeat_Fn :: #type (display: *Display, detectable: s32, supported: *s32) -> s32 #c_call;
+
 ensure_x_display :: () -> *Display {
     if !x_global_display {
         x_global_display = XOpenDisplay(null);
+        if x_global_display {
+            XSetErrorHandler(x_error_handler);
+            // Held keys then send repeated KeyPress only, with no fake KeyRelease in between.
+            x11 := dlopen("libX11.so.6", RTLD_LAZY);
+            if x11 {
+                detect := cast(XkbSetDetectableAutoRepeat_Fn) dlsym(x11, "XkbSetDetectableAutoRepeat");
+                supported: s32;
+                if detect detect(x_global_display, 1, *supported);
+            }
+        }
     }
     return x_global_display;
 }
@@ -576,10 +602,10 @@ cursor_glyph_for_name :: (name: string) -> u32, bool {
         case "sb_v_double_arrow"; return 116, true;
         case "nesw-resize"; #through;
         case "sw-resize"; #through;
-        case "ne-resize"; return 134, true; // XC_top_left_corner
+        case "ne-resize"; return 136, true; // XC_top_right_corner ("/")
         case "nwse-resize"; #through;
         case "se-resize"; #through;
-        case "nw-resize"; return 136, true; // XC_top_right_corner
+        case "nw-resize"; return 134, true; // XC_top_left_corner ("\")
         case "sizing";    #through;
         case "resize";    return 120, true; // XC_sizing
         case "pencil";    #through;
@@ -701,6 +727,14 @@ state_atom_for_name :: (display: *Display, name: string) -> Atom, bool {
     return atom, atom != 0;
 }
 
+// True until the window manager has mapped the window (map state is the server's, so after our own
+// XMapWindow it stays IsUnmapped while a WM that redirects maps is still deciding).
+window_is_unmapped :: (win: *CWindow) -> bool {
+    attr: XWindowAttributes;
+    if XGetWindowAttributes(win.display, win.window, *attr) == 0 return false;
+    return attr.map_state == IsUnmapped;
+}
+
 // Adds/removes an EWMH state atom via a _NET_WM_STATE ClientMessage to the root window.
 // `name` may be a short name ("above", "fullscreen") or a full atom name.
 // "maximized" is a convenience for both MAXIMIZED_VERT and MAXIMIZED_HORZ.
@@ -714,7 +748,8 @@ set_window_state :: (win: *CWindow, name: string, enabled: bool) -> bool {
         atom1 = XInternAtom(win.display, "_NET_WM_STATE_MAXIMIZED_VERT", 0);
         atom2 = XInternAtom(win.display, "_NET_WM_STATE_MAXIMIZED_HORZ", 0);
     } else {
-        atom1, ok := state_atom_for_name(win.display, name);
+        ok: bool;
+        atom1, ok = state_atom_for_name(win.display, name); // assign: a new `atom1` here would shadow the outer one
         if !ok {
             log_error("win:set_state: invalid state name '%'\n", name);
             return false;
@@ -723,6 +758,30 @@ set_window_state :: (win: *CWindow, name: string, enabled: bool) -> bool {
     }
 
     message_atom := XInternAtom(win.display, "_NET_WM_STATE", 0);
+
+    // Not mapped yet (or the WM has not mapped it yet): the WM ignores client messages for a window
+    // it does not manage, but it reads the _NET_WM_STATE property when it maps the window.
+    if window_is_unmapped(win) {
+        current: [..] s64;
+        current.allocator = temp;
+        data, actual_type, format, count, ok := read_x_property(win.display, win.window, message_atom);
+        if ok {
+            if actual_type == XA_ATOM && format == 32 for 0..cast(s64) count - 1 array_add(*current, (cast(*s64) data)[it]);
+            XFree(data);
+        }
+        for wanted: Atom.[atom1, atom2] {
+            if wanted == 0 continue;
+            index := -1;
+            for current if x_prop_u64(it) == wanted { index = it_index; break; }
+            if enabled && index < 0 array_add(*current, cast(s64) wanted);
+            if !enabled && index >= 0 array_ordered_remove_by_index(*current, index);
+        }
+        if current.count == 0 XDeleteProperty(win.display, win.window, message_atom);
+        else XChangeProperty(win.display, win.window, message_atom, XA_ATOM, 32, PropModeReplace, cast(*u8) current.data, cast(s32) current.count);
+        XFlush(win.display);
+        return true;
+    }
+
     send_ewmh_client_message(win, message_atom, action, cast(s32) atom1, cast(s32) atom2, 1, 0);
     return true;
 }
@@ -775,10 +834,15 @@ set_window_desktop :: (win: *CWindow, desktop: u32) -> bool {
     if !win.display || !win.window return false;
     atom := XInternAtom(win.display, "_NET_WM_DESKTOP", 0);
     value: s64 = cast(s64) cast(u32) desktop;
-    // Keep the property in sync immediately and ask the WM via the EWMH client message.
-    XChangeProperty(
-        win.display, win.window, atom, XA_CARDINAL, 32, PropModeReplace,
-        cast(*u8) *value, 1);
+    // EWMH: before the window is mapped the client owns _NET_WM_DESKTOP; afterwards only the WM
+    // writes it and clients ask with a message.
+    if window_is_unmapped(win) {
+        XChangeProperty(
+            win.display, win.window, atom, XA_CARDINAL, 32, PropModeReplace,
+            cast(*u8) *value, 1);
+        XFlush(win.display);
+        return true;
+    }
     send_ewmh_client_message(win, atom, u32_as_s32(desktop), 1, 0, 0, 0);
     return true;
 }
@@ -941,6 +1005,18 @@ set_ewmh_window_type :: (win: *CWindow, types: EWMH_Window_Type) {
 // Shared multi-window event pump
 // ============================================================
 
+// The unshifted keysym of a key event. Keypad keys report their navigation meaning (KP_End, KP_Left,
+// ...) at index 0 while NumLock is off and the digit at index 1, so "kp1" would only match with
+// NumLock on. Map them to the digit/KP_Decimal so a key means the same thing either way.
+event_keysym :: (key: *XKeyEvent) -> KeySym {
+    sym := XLookupKeysym(key, 0);
+    if sym >= XK_KP_Home && sym <= XK_KP_Delete {
+        numeric := XLookupKeysym(key, 1);
+        if numeric != NoSymbol return numeric;
+    }
+    return sym;
+}
+
 find_window_by_xid :: (windows: [] *CWindow, xid: Window) -> *CWindow {
     for win: windows {
         if win && win.window == xid return win;
@@ -1046,7 +1122,13 @@ poll_events :: (windows: [] *CWindow) {
             }
             mark_all_stacking_dirty(windows);
 
-            case UnmapNotify; #through;
+            case UnmapNotify;
+            // No LeaveNotify arrives when a window is unmapped under the pointer; without this it
+            // would stay "hovered" until the next crossing event.
+            win := find_window_by_xid(windows, event.xany.window);
+            if win win.hovered = false;
+            mark_all_stacking_dirty(windows);
+
             case CirculateNotify; #through;
             case CreateNotify; #through;
             case DestroyNotify;
@@ -1083,7 +1165,11 @@ poll_events :: (windows: [] *CWindow) {
 
             case LeaveNotify;
             win := find_window_by_xid(windows, event.xcrossing.window);
-            if win win.hovered = false;
+            if win {
+                win.hovered = false;
+                win.mouse_x = event.xcrossing.x; // where the pointer left, not the last motion event
+                win.mouse_y = event.xcrossing.y;
+            }
 
             case PropertyNotify;
             // Handled above before the per-window switch (root and foreign client properties).
@@ -1100,7 +1186,7 @@ poll_events :: (windows: [] *CWindow) {
             win := find_window_by_xid(windows, event.xany.window);
             if !win continue;
 
-            sym := XLookupKeysym(*event.xkey, 0);
+            sym := event_keysym(*event.xkey);
             if sym != NoSymbol {
                 if !array_find(win.keys_down, sym) {
                     array_add(*win.keys_down, sym);
@@ -1133,7 +1219,7 @@ poll_events :: (windows: [] *CWindow) {
             win := find_window_by_xid(windows, event.xany.window);
             if !win continue;
 
-            sym := XLookupKeysym(*event.xkey, 0);
+            sym := event_keysym(*event.xkey);
             if sym != NoSymbol {
                 // Skip X11 auto-repeat fake KeyRelease/KeyPress pairs for the same window
                 if XPending(display) > 0 {
@@ -1200,6 +1286,7 @@ poll_events :: (windows: [] *CWindow) {
 
 begin_drawing :: (win: *CWindow) {
     Simp.set_render_target(win.window, .LEFT_HANDED);
+    win.drawing = true;
 }
 
 // Keep the X window background equal to the last clear color. The server fills newly exposed
@@ -1218,7 +1305,9 @@ set_window_background_color :: (win: *CWindow, r, g, b, a: float) {
 }
 
 end_drawing :: (win: *CWindow) {
+    draw_error_banner(win, false); // only when a script error is showing
     Simp.immediate_flush();
+    win.drawing = false;
     Simp.swap_buffers(win.window);
 }
 
@@ -1265,8 +1354,22 @@ set_strut :: (win: *CWindow, edge: Strut_Edge, thickness: s64, start: s64 = -1, 
     span_start := start;
     span_end := end;
 
+    // The strut distance counts from the edge of the whole screen, not of the monitor the bar is on:
+    // a bar 32 px high at the bottom of a monitor that ends above the screen's bottom edge reserves
+    // 32 + the gap.
+    reserved := thickness;
+    mon, has_mon := monitor_for_window(win);
+    if has_mon {
+        screen := XDefaultScreen(win.display);
+        if edge == {
+            case .LEFT;   reserved += cast(s64) mon.x;
+            case .TOP;    reserved += cast(s64) mon.y;
+            case .RIGHT;  reserved += cast(s64) XDisplayWidth(win.display, screen)  - (cast(s64) mon.x + cast(s64) mon.w);
+            case .BOTTOM; reserved += cast(s64) XDisplayHeight(win.display, screen) - (cast(s64) mon.y + cast(s64) mon.h);
+        }
+    }
+
     if span_start < 0 || span_end < 0 {
-        mon, has_mon := monitor_for_window(win);
         if has_mon {
             mon_start: s64 = ifx horizontal then mon.x else mon.y;
             mon_size:  s64 = ifx horizontal then mon.w else mon.h;
@@ -1293,7 +1396,7 @@ set_strut :: (win: *CWindow, edge: Strut_Edge, thickness: s64, start: s64 = -1, 
     partial: [12] u64;
     legacy:  [4]  u64;
 
-    t := cast(u64) thickness;
+    t := cast(u64) max(reserved, 0);
     s := cast(u64) span_start;
     e := cast(u64) span_end;
 

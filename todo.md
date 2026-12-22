@@ -1,14 +1,14 @@
-### 1. ;;DONE;; Drawing Primitives (Jai + Lua)
+### ;;DONE;; Drawing Primitives (Jai + Lua)
 
 * [x] **`draw_rect(x, y, w, h, r, g, b, a)`** — wrapper around `Simp.set_shader_for_color()` + `Simp.immediate_quad(...)`
-* [ ] **`draw_rect_outline(x, y, w, h, thickness, r, g, b, a)`** — 4 quads (useful for borders & debugging layouts)
+* [x] **`draw_rect_outline(x, y, w, h, thickness, r, g, b, a)`** — 4 quads (useful for borders & debugging layouts)
 * [x] **`draw_circle(cx, cy, radius, r, g, b, a, segments?)`** — triangle fan via `Simp.immediate_triangle` and of course draw_circle_outline
 * [x] **`draw_line(x1, y1, x2, y2, thickness, r, g, b, a)`** — oriented quad using a perpendicular normal
 * [x] **Scissor / Clipping** — `draw.push_clip(x, y, w, h)` / `draw.pop_clip()`: nested clips intersect, each render target has its own stack
 * [x] **Textures / Images** — `image.load` / `image.from_rgba` / `image.size` / `image.destroy`, `draw.image(img, x, y, w?, h?, tint?, { src, flip_x, flip_y })`, images usable as shader uniforms
 * [x] **Custom Shaders** — passing custom GLSL fragment shaders (blur, vignette, drop shadow, rounded corners) since `Simp` alone only gives you basic color/texture shaders
 
-### 2. ;;DONE;;    Fonts & Text
+### ;;DONE;; Fonts & Text
 
 * [x] **Font loading** — `load_font(path, pixel_height)` returning a font ID/handle (via `Simp.get_font_at_size`)
 * [x] **Basic text drawing** — `draw_text(font, text, x, y, r, g, b, a)` (`Simp.draw_text`)
@@ -16,16 +16,7 @@
 * [x] **Word wrapping** — `draw_text_wrapped(font, text, x, y, max_width, r, g, b, a)` and `measure_text_wrapped(font, text, max_width) -> w, h` (splitting on whitespace, handling `\n`, advancing by line height)
 * [x] **Alignment** — left / center / right (built easily on top of `measure_text`)
 
-### 3. ;;ZERO;;    Layout (Flex / Grid)
-
-*(Best written in **Lua** directly on top of `measure_text` + `window_get_size`, rather than in Jai, so you can iterate fast without recompiling.)*
-
-* [ ] **Box model helper** — `{ x, y, w, h, padding, gap }`
-* [ ] **Flex layout (row / column)** — `begin_row` / `begin_column` / `end_layout`, supporting `gap`, `padding`, `align` (start/center/end), `justify` (start/center/end/space-between), and `grow`
-* [ ] **Grid layout** — `begin_grid(cols, gap, padding)` for icon grids, dashboards, or calendars
-* [ ] **Rect hit-testing** — `is_hovered(x, y, w, h)` and `is_clicked(x, y, w, h, btn?)` for immediate-mode widgets
-
-### 4. ;;DONE;;    Input Getters (Wiring Existing + Adding Keyboard)
+### ;;DONE;; Input Getters (Wiring Existing + Adding Keyboard)
 
 * [x] **Mouse position** — `get_mouse_pos() -> mx, my` *(watch X11 top-left vs `Simp` bottom-left Y flip)*
 * [x] **Mouse buttons** — `is_mouse_down(btn?)`, `is_mouse_pressed(btn?)`, and add `mouse_released` (`is_mouse_released(btn?)`) for click-on-release widgets
@@ -34,22 +25,25 @@
 * [x] **Text input buffer** — capture typed UTF-8 characters (`XLookupString` / XIM) for future text inputs/search bars
 * [x] **Clipboard** — `get_clipboard()` / `set_clipboard(text)` (later, once you have text inputs)
 
-### 5. ;;DONE;;    Small Window / Cleanup Items Left in Your Files
+### ;;DONE;; Small Window / Cleanup Items Left in Your Files
 
 * [x] **Expose `set_strut` / `clear_strut` & `set_wm_class`** in `window_bindings.jai` (already implemented in `window.jai`)
 * [x] **Expose `window_get_pos` / `window_set_pos`** (`XMoveWindow`) so bars and popups can place themselves precisely
 * [x] **Multiple windows (later)** — turn `g_win` into Lua userdata when you're ready to run a bar + desktop + overlay in one script
 
 
+### ;;ZERO;; [[LUA]] Layout (Flex / Grid)
 
+*(Best written in **Lua** directly on top of `measure_text` + `window_get_size`, rather than in Jai, so you can iterate fast without recompiling.)*
 
+* [ ] **Box model helper** — `{ x, y, w, h, padding, gap }`
+* [ ] **Flex layout (row / column)** — `begin_row` / `begin_column` / `end_layout`, supporting `gap`, `padding`, `align` (start/center/end), `justify` (start/center/end/space-between), and `grow`
+* [ ] **Grid layout** — `begin_grid(cols, gap, padding)` for icon grids, dashboards, or calendars
+* [ ] **Rect hit-testing** — `is_hovered(x, y, w, h)` and `is_clicked(x, y, w, h, btn?)` for immediate-mode widgets
 
-### 2. X11 Shell, Workspaces & Input (Jai)
-
+### ;;ZERO;; [[JAI]] X11 Shell, Workspaces & Input (Jai)
 * **IPC:** so we can tell the lua script from outside to do X action
-* **`idler`:** `dlopen` `libXss.so.1` (`XScreenSaverAllocInfo` / `XScreenSaverQueryInfo` reading `info->idle` in ms) for simple polling, or use the `XSync` `IDLETIME` system counter (`XSyncQueryExtension` / `XSyncListSystemCounters`) inside `libXext.so.6` (already loaded for `XShape`) for alarm-driven wakeups; pair with `org.freedesktop.login1.Manager`'s `PrepareForSleep` signal over D-Bus so a locker triggers before suspend (`true`) and resets on resume (`false`).
-
-### 3. D-Bus & System Services (Jai)
+### ;;ZERO;; [[LUA]] D-Bus & System Services (lua and luajit)
 
 * **`dbus` (shared foundation):** runtime-load `libdbus-1.so.3` (Debian `libdbus-1-3`, works on both systemd and non-systemd Linux) instead of GLib/GDBus—or `sd-bus` in `libsystemd` if you want a smaller systemd-only API—supporting both session and system buses, method calls, non-blocking socket dispatch, and `org.freedesktop.DBus.Properties.PropertiesChanged` signals.
 * **`mpris` (needs `dbus`):** discover session bus names prefixed with `org.mpris.MediaPlayer2.`, bind `/org/mpris/MediaPlayer2` implementing `org.mpris.MediaPlayer2` (`Identity`, `DesktopEntry`, `Raise`, `Quit`, `CanRaise`, `CanQuit`) and `org.mpris.MediaPlayer2.Player` (`PlaybackStatus`, `Metadata`, `LoopStatus`, `CanControl`, `Seek`, `mpris:trackid`, `MinimumRate` / `MaximumRate`; optional `TrackList` / `Playlists`), and update reactively via `org.freedesktop.DBus.Properties.PropertiesChanged`.
@@ -58,10 +52,3 @@
 * **`battery`:** wrap direct sysfs reads on `/sys/class/power_supply/BAT0` (or `BAT1`: `capacity`, `status`, `energy_now`, `energy_full`, `power_now`) into a reusable module with fallback discovery, and optionally add `org.freedesktop.UPower.Device` over `dbus` (`NativePath`, `State`, `EnergyFull`, `EnergyFullDesign`, `EnergyRate`, `Capacity`, `ChargeStartThreshold`, `ChargeEndThreshold`) for push updates, battery health, and charge thresholds.
 * **`pam` (standalone, for lock screen):** runtime-load `libpam.so.0` and run `pam_start` → `pam_authenticate` → `pam_acct_mgmt` → `pam_end` (with `pam_strerror` for errors) against a service file under `/etc/pam.d/`; run authentication on a worker thread so wrong-password delays don't stall rendering, zero password buffers immediately afterward, and note that `pam_unix` delegates `/etc/shadow` verification to the setuid-root `unix_chkpwd` helper so the shell process itself generally doesn't need root.
 
-### 4. Pure-Lua Layer
-
-* Layout solver (`row` / `column` / `stack`), animation/spring helpers + `dt` clamp, string-ID widget state (`hot` / `active` / `focused`), reusable GLSL shader pack, and an on-screen error banner.
-
----
-
-**Dependency order for the new items:** `workspace`, sysfs `battery`, read-only `brightness`, and `pam` need no D-Bus; `dbus` unlocks `mpris`, `systray` (SNI), logind `brightness` writes, `idler`'s `PrepareForSleep` hook, and optional `UPower` battery events.
