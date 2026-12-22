@@ -3,10 +3,12 @@
 -- Run it:
 --     ./antest example/hot_reload/main.lua
 --
--- While the window is open, edit mid.lua or nested.lua and save. The require wrapper tracks
--- the backing file of each module; a change clears package.loaded for all tracked modules
--- and reloads main.lua, which calls on_reload() (state survives because it is a global).
--- mid.lua directly requires nested.lua, so editing nested.lua also reloads both modules.
+-- While the window is open, edit mid.lua or nested.lua and save. The require wrapper remembers
+-- which module requires which: a changed file reloads that module and the modules that require it
+-- (editing nested.lua reloads nested and mid, editing mid.lua reloads only mid), then main.lua runs
+-- again and calls on_reload(). Editing only main.lua re-runs no module, so their state is kept
+-- (and `ffi.cdef` in a module is never declared twice). Libraries embedded in the executable
+-- (sysfs, dbus, ...) are loaded once and never reloaded.
 --
 -- Escape closes the window; SMOKE_FRAMES=N auto-exits after N frames.
 

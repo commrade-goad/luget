@@ -619,6 +619,8 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
         shaders_poll_reload();
     }
 
+    type_flags: EWMH_Window_Type;
+
     if has_opts {
         // ewmh_type = "dock" or ewmh_type = { "dock", "utility" }
         push_table_field(L, opts_idx, "ewmh_type");
@@ -648,6 +650,7 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
         }
         Lua.lua_pop(L, 1);
         if flags != 0 set_ewmh_window_type(win, flags);
+        type_flags = flags;
 
         // wm_class = { "res_name", "res_class" }
         push_table_field(L, opts_idx, "wm_class");
@@ -689,6 +692,69 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
         if !accept_input set_window_input_enabled(win, false);
     }
 
+    // Workspace and WM state, written before the window is mapped so the WM honours it from the start.
+    //   desktop = "all" | n   the workspace (0-based); "all" is _NET_WM_DESKTOP = 0xFFFFFFFF
+    //   sticky  = true        on every workspace (desktop = "all" plus the sticky state)
+    //   state   = { "sticky", "below", "skip_taskbar", "skip_pager", "above", ... }  (replaces the defaults)
+    // `desktop` and `dock` windows default to all workspaces, sticky, and hidden from taskbars and pagers;
+    // `desktop` windows also stay below.
+    {
+        states: [..] string;
+        states.allocator = temp;
+        want_desktop: s64 = -2; // -2: leave it to the WM, -1: all workspaces, n: workspace n
+
+        if (type_flags & .DESKTOP) != 0 || (type_flags & .DOCK) != 0 {
+            want_desktop = -1;
+            array_add(*states, "sticky");
+            array_add(*states, "skip_taskbar");
+            array_add(*states, "skip_pager");
+            if (type_flags & .DESKTOP) != 0 array_add(*states, "below");
+        }
+
+        if has_opts {
+            if opt_table_bool(L, opts_idx, "sticky", false) {
+                want_desktop = -1;
+                already := false;
+                for states if it == "sticky" already = true;
+                if !already array_add(*states, "sticky");
+            }
+
+            push_table_field(L, opts_idx, "desktop");
+            dt := Lua.lua_type(L, -1);
+            if dt == LUA_T_STRING {
+                dname := to_lower_copy(Lua.to_string(L, -1),, temp);
+                if dname == "all" || dname == "sticky" then want_desktop = -1;
+                else log_error("window.create: desktop must be \"all\" or a workspace number, not '%'\n", dname);
+            } else if dt == LUA_T_NUMBER {
+                want_desktop = max(cast(s64) Lua.lua_tointeger(L, -1), 0);
+            }
+            Lua.lua_pop(L, 1);
+
+            push_table_field(L, opts_idx, "state");
+            st := Lua.lua_type(L, -1);
+            if st == LUA_T_STRING {
+                states.count = 0;
+                array_add(*states, copy_string(Lua.to_string(L, -1),, temp));
+            } else if st == LUA_T_TABLE {
+                states.count = 0;
+                tbl_idx := Lua.lua_gettop(L);
+                i: s32 = 1;
+                while true {
+                    Lua.lua_rawgeti(L, tbl_idx, i);
+                    if Lua.lua_type(L, -1) != LUA_T_STRING { Lua.lua_pop(L, 1); break; }
+                    array_add(*states, copy_string(Lua.to_string(L, -1),, temp));
+                    Lua.lua_pop(L, 1);
+                    i += 1;
+                }
+            }
+            Lua.lua_pop(L, 1);
+        }
+
+        if want_desktop == -1 set_window_desktop(win, 0xFFFFFFFF);
+        else if want_desktop >= 0 set_window_desktop(win, cast(u32) want_desktop);
+        for states set_window_state(win, it, true);
+    }
+
     if !resizable set_window_resizable(win, false);
     if !wm_input set_window_wm_input(win, false);
 
@@ -699,7 +765,7 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
     return id;
 }
 
-// window.create({ x?, y?, w?, h?, title?, msaa?, fps?, override_redirect?, ewmh_type?, wm_class?, strut?, monitor?, fullscreen?, input?, click_through?, resizable?, coords?, wm_input? }) -> win | nil
+// window.create({ x?, y?, w?, h?, title?, msaa?, fps?, override_redirect?, ewmh_type?, wm_class?, strut?, monitor?, fullscreen?, input?, click_through?, resizable?, coords?, wm_input?, desktop?, sticky?, state? }) -> win | nil
 lua_window_create :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         has_opts := Lua.lua_type(L, 1) == LUA_T_TABLE;

@@ -17,14 +17,67 @@ Required_File :: struct {
 g_required_files: [..] Required_File;
 
 REQUIRE_WRAPPER_LUA :: #string LUA
+-- ffi.cdef: a hot reload runs a module again, and declaring the same C types a second time is an
+-- error ("attempt to redefine"). The C type namespace belongs to the Lua state and survives the
+-- reload, so a declaration that was already made, word for word, is skipped.
+do
+    local ffi = require("ffi")
+    local real_cdef = ffi.cdef
+    local declared = {}
+    ffi.cdef = function(def, ...)
+        if select("#", ...) == 0 and type(def) == "string" then
+            if declared[def] then return end
+            local ok, err = pcall(real_cdef, def)
+            if not ok then
+                if tostring(err):find("redefine", 1, true) then
+                    err = tostring(err) .. "\n(an ffi.cdef changed after it was declared; hot reload cannot redeclare C types, restart the program)"
+                end
+                error(err, 2)
+            end
+            declared[def] = true
+            return
+        end
+        return real_cdef(def, ...)
+    end
+end
+
+-- require: remembers which module requires which, so that when a file changes only that module
+-- and the modules that (directly or not) require it are loaded again. Modules the edited file
+-- has nothing to do with keep their state and are not run twice.
 local __orig_require = require
+local __loading = {}      -- names of the modules being loaded right now (innermost last)
+local __dependents = {}   -- __dependents[name][parent] = true: parent required name
+
+function __require_invalidate(name, seen)
+    seen = seen or {}
+    if seen[name] then return end
+    seen[name] = true
+    package.loaded[name] = nil
+    local parents = __dependents[name]
+    if parents then
+        for parent in pairs(parents) do __require_invalidate(parent, seen) end
+    end
+end
+
 function require(name)
+    local parent = __loading[#__loading]
+    if parent and type(name) == "string" then
+        local parents = __dependents[name]
+        if not parents then parents = {}; __dependents[name] = parents end
+        parents[parent] = true
+    end
+
     local path = nil
     if type(name) == "string" and package.preload[name] == nil and package.searchpath then
         path = package.searchpath(name, package.path)
     end
     local loaded_before = package.loaded[name] ~= nil
-    local result = __orig_require(name)
+
+    __loading[#__loading + 1] = name
+    local ok, result = pcall(__orig_require, name)
+    __loading[#__loading] = nil
+    if not ok then error(result, 0) end
+
     if path ~= nil then
         __require_loaded(name, path, loaded_before)
     end
@@ -73,17 +126,36 @@ install_require_wrapper :: (L: *Lua.lua_State) {
     if !ok log_error("Failed to install require wrapper: %\n", err);
 }
 
-clear_lua_package_loaded :: (L: *Lua.lua_State, name: string) {
+// True while package.loaded still holds the module.
+lua_module_loaded :: (L: *Lua.lua_State, name: string) -> bool {
+    loaded := false;
     Lua.lua_getglobal(L, "package");
     if Lua.lua_type(L, -1) == LUA_T_TABLE {
         push_table_field(L, -1, "loaded");
         if Lua.lua_type(L, -1) == LUA_T_TABLE {
-            Lua.lua_pushnil(L);
-            Lua.set_field(L, -2, name);
+            push_table_field(L, -1, name);
+            loaded = Lua.lua_type(L, -1) != LUA_T_NIL;
+            Lua.lua_pop(L, 1);
         }
         Lua.lua_pop(L, 1);
     }
     Lua.lua_pop(L, 1);
+    return loaded;
+}
+
+// Forgets the module and every module that requires it (see __require_invalidate above), so the
+// next require runs them again. Nothing else is touched.
+invalidate_lua_module :: (L: *Lua.lua_State, name: string) {
+    Lua.lua_getglobal(L, "__require_invalidate");
+    if !Lua.lua_isfunction(L, -1) {
+        Lua.lua_pop(L, 1);
+        return;
+    }
+    Lua.lua_pushlstring(L, name.data, cast(u64) name.count);
+    if Lua.lua_pcall(L, 1, 0, 0) != Lua.LUA_OK {
+        log_error("require: %\n", Lua.to_string(L, -1));
+        Lua.lua_pop(L, 1);
+    }
 }
 
 script_report_error :: (script: *Script, where: string, err: string) {
@@ -124,11 +196,13 @@ script_load :: (L: *Lua.lua_State, script: *Script) -> bool {
         return false;
     }
 
-    // Forget modules the reloaded script no longer requires.
+    // Forget files of modules that are gone. A module is gone when nothing loaded it again after it
+    // was invalidated. One that is still in package.loaded stays tracked even if this run of the
+    // script did not call require for it: it may be required by a module that was kept as it was.
     i := 0;
     while i < g_required_files.count {
         r := g_required_files[i];
-        if !r.seen {
+        if !r.seen && !lua_module_loaded(L, r.name) {
             free(r.name);
             free(r.path);
             g_required_files[i] = g_required_files[g_required_files.count - 1];
@@ -180,18 +254,17 @@ script_changed :: (L: *Lua.lua_State, script: *Script) -> bool {
         changed = true;
     }
 
+    // Only the modules whose file changed (and the modules requiring them) are loaded again. When
+    // just the script changed, every module keeps its state and `require` returns it as it was.
     for *r: g_required_files {
         m, sz, ex := file_modtime_and_size(r.path);
         if !ex || sz == 0 continue;
         if compare_apollo_times(m, r.modtime) == 0 continue;
         r.modtime = m;
         changed = true;
+        invalidate_lua_module(L, r.name);
     }
 
-    if changed {
-        // Reload every required module so edits propagate through nested requires too.
-        for r: g_required_files clear_lua_package_loaded(L, r.name);
-    }
     return changed;
 }
 
@@ -233,6 +306,7 @@ main :: () {
     text_edit_register(L);
     set_package_path(L);
     install_require_wrapper(L);
+    install_embedded_libs(L);
     watch_init();
 
     // First load. If it fails we stay alive polling for fixes.
@@ -360,4 +434,4 @@ Lua :: #import "luajit";
 #load "jobs.jai";
 #load "text_edit.jai";
 #load "errors.jai";
-
+#load "embedded_libs.jai";
