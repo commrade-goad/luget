@@ -65,8 +65,8 @@ The following are only loaded with `require`:
 
 - `require("surface")`, `require("textbox")` (preloaded)
 - Embedded Lua modules compiled into the luget executable: `battery`,
-  `brightness`, `dbus`, `idle_inhibit`, `logind`, `mpris`, `pam`, `sysfs`, `xss`.
-  See [Embedded Lua modules](#embedded-lua-modules).
+  `brightness`, `dbus`, `idle_inhibit`, `layout`, `logind`, `mpris`, `pam`,
+  `sysfs`, `xss`. See [Embedded Lua modules](#embedded-lua-modules).
 - Any normal Lua files next to the script or on the standard Lua `package.path`.
 
 General rules:
@@ -1737,6 +1737,46 @@ Small helpers for `/sys` (and `/proc`) files:
 - `sysfs.read(path) -> string | nil`: trimmed file contents.
 - `sysfs.read_num(path) -> number | nil`, `sysfs.write(path, value) -> boolean`,
   `sysfs.exists(path) -> boolean`.
+
+### `require("layout")`
+
+Pure-Lua box/flex/grid layout solver and rectangle hit-testing.
+
+- Box model: `layout.box(x, y, w, h [, padding [, gap]]) -> { x, y, w, h,
+  padding, gap }`; `layout.inset(box [, padding]) -> inner_box`. `padding` is
+  a number, or a table with `left`/`l`/`right`/`r`/`top`/`t`/`bottom`/`b` or
+  `x`/`y`. `gap` may be a number or `{ x =, y = }`.
+- Flex containers use a builder/stack API:
+  `layout.begin_row(opts)`, `layout.begin_column(opts)`,
+  `layout.item(spec)`, `layout.end_layout([callback]) -> boxes`.
+  `opts`: `x`, `y`, `w`, `h` (with `win = window_object`, missing `w`/`h`
+  default to `win:get_size()`), `gap`, `padding`, `align` (`"stretch"` default,
+  `"start"`, `"center"`, `"end"` cross-axis), `justify` (`"start"` default,
+  `"center"`, `"end"`, `"space-between"` main-axis).
+- Flex item `spec`: `w`, `h` fixed sizes (an omitted cross-axis size
+  stretches when aligned `"stretch"`; an omitted main-axis size is `0`),
+  `grow` (non-negative weight sharing leftover main-axis space
+  proportionally), per-item `align`, `min_w`/`max_w`/`min_h`/`max_h` clamps,
+  and optional `id`.
+- Grid: `layout.begin_grid(cols, gap, padding, opts)` or
+  `layout.begin_grid{ cols =, gap =, padding =, x =, y =, w =, h =, cell_h =,
+  row_h =, win = }`. Each item is `layout.item{ id?, colspan = 1, w?, h?,
+  min_w?, max_w?, min_h?, max_h?, align?, valign? }`. Columns share the
+  inner width equally; `colspan` spans columns; row height is
+  `cell_h`/`row_h` or the tallest explicit `h` in that row (a row with neither
+  is height `0`). `align`/`valign` default to `"stretch"` and also accept
+  `"start"`, `"center"`, `"end"` when an explicit item size is smaller.
+- `layout.end_layout([callback])` solves and pops the current container,
+  returning a 1-based array of boxes `{ x, y, w, h, id?, spec, index, ... }`;
+  grid boxes also have `row`, `col`, `colspan`. `boxes.by_id[id]` maps item
+  `id`s to their boxes. If `callback(box, spec, index)` is given it runs for
+  each box after solving (nested `begin_*` layouts may be opened/called there).
+- Hit testing: `layout.is_hovered(x, y, w, h [, win])` or
+  `layout.is_hovered(box [, win])`; `layout.is_clicked(x, y, w, h [, btn
+  [, win]])` or `layout.is_clicked(box [, btn [, win]])`. `btn` defaults to
+  `"left"`; without `win` the global `mouse.*` helpers are used. A rectangle
+  is half-open (`x <= px < x + w`); `is_clicked` is true on the frame the
+  button is pressed while hovered.
 
 ### `require("dbus")`
 

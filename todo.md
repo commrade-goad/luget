@@ -45,10 +45,10 @@
 
 *(Best written in **Lua** directly on top of `measure_text` + `window_get_size`, rather than in Jai, so you can iterate fast without recompiling.)*
 
-* [ ] **Box model helper** — `{ x, y, w, h, padding, gap }`
-* [ ] **Flex layout (row / column)** — `begin_row` / `begin_column` / `end_layout`, supporting `gap`, `padding`, `align` (start/center/end), `justify` (start/center/end/space-between), and `grow`
-* [ ] **Grid layout** — `begin_grid(cols, gap, padding)` for icon grids, dashboards, or calendars
-* [ ] **Rect hit-testing** — `is_hovered(x, y, w, h)` and `is_clicked(x, y, w, h, btn?)` for immediate-mode widgets
+* [x] **Box model helper** — `{ x, y, w, h, padding, gap }`
+* [x] **Flex layout (row / column)** — `begin_row` / `begin_column` / `end_layout`, supporting `gap`, `padding`, `align` (start/center/end), `justify` (start/center/end/space-between), and `grow`
+* [x] **Grid layout** — `begin_grid(cols, gap, padding)` for icon grids, dashboards, or calendars
+* [x] **Rect hit-testing** — `is_hovered(x, y, w, h)` and `is_clicked(x, y, w, h, btn?)` for immediate-mode widgets
 
 
 ### ;;WORK;; REST
