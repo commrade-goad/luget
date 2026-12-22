@@ -146,7 +146,6 @@ main :: () {
 Lua :: #import "luajit";
 #load "workspace.jai";
 #load "window.jai";
-#load "window_bindings.jai";
 #load "graphics.jai";
 #load "font.jai";
 #load "image.jai";

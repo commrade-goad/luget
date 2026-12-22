@@ -41,7 +41,7 @@
 * [x] (Lua, `example/lib/pam.lua`; forked child instead of a thread, sample service in `example/pam.d/`) **`pam` (standalone, for lock screen):** runtime-load `libpam.so.0` and run `pam_start` → `pam_authenticate` → `pam_acct_mgmt` → `pam_end` (with `pam_strerror` for errors) against a service file under `/etc/pam.d/`; run authentication on a worker thread so wrong-password delays don't stall rendering, zero password buffers immediately afterward, and note that `pam_unix` delegates `/etc/shadow` verification to the setuid-root `unix_chkpwd` helper so the shell process itself generally doesn't need root.
 
 
-### ;;ZERO;; Layout (Flex / Grid)
+### ;;DONE;; Layout (Flex / Grid)
 
 *(Best written in **Lua** directly on top of `measure_text` + `window_get_size`, rather than in Jai, so you can iterate fast without recompiling.)*
 

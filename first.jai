@@ -39,7 +39,7 @@ operator == :: (a: string, b: string) -> bool {
     }
     set_build_options(target_options, w);
 
-    add_build_file("main.jai", w);
+    add_build_file("src/main.jai", w);
     set_build_options_dc(.{ do_output = false });
 
     compiler_begin_intercept(w);
