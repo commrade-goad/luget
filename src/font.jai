@@ -69,11 +69,11 @@ font_entry :: (L: *Lua.lua_State, index: s32) -> *Font_Entry {
     return g_fonts[id - 1];
 }
 
-// ============================================================
-// Fallback glyphs
-// ============================================================
-
-Fallback_State :: enum u8 { PENDING; FOUND; NONE; }
+Fallback_State :: enum u8 {
+    PENDING;
+    FOUND;
+    NONE;
+}
 
 Fallback_Entry :: struct {
     state: Fallback_State;
@@ -81,7 +81,7 @@ Fallback_Entry :: struct {
 }
 
 Fallback_Job :: struct {
-    process: Process;      // must not move while running, hence heap allocated
+    process: Process;
     started: bool;
     code:    u32;
     deadline: float64;
@@ -96,14 +96,12 @@ Text_Run :: struct {
     font: *Simp.Dynamic_Font;
 }
 
-// Never drawn: zero width characters, joiners, direction marks, variation selectors.
 is_invisible :: (code: u32) -> bool {
     return code == 0x00AD || (code >= 0x200B && code <= 0x200F) || (code >= 0x202A && code <= 0x202E)
         || code == 0x2060 || code == 0xFEFF || (code >= 0xFE00 && code <= 0xFE0F)
         || (code >= 0xE0100 && code <= 0xE01EF);
 }
 
-// Spaces of other widths stay with the font asked for.
 is_space :: (code: u32) -> bool {
     return code == 0xA0 || (code >= 0x2000 && code <= 0x200A) || code == 0x202F || code == 0x205F || code == 0x3000;
 }
@@ -112,8 +110,6 @@ font_has :: (font: *Simp.Dynamic_Font, code: u32) -> bool {
     return FT.FT_Get_Char_Index(font.private1, code) != 0;
 }
 
-// A font for `code`, found by an earlier lookup. Null while it is being looked up, if there is
-// none, or if it cannot be loaded.
 fallback_font :: (code: u32, size: int) -> *Simp.Dynamic_Font {
     entry := table_find_pointer(*g_fallbacks, code);
     if !entry {
@@ -132,7 +128,6 @@ fallback_font :: (code: u32, size: int) -> *Simp.Dynamic_Font {
     return null;
 }
 
-// Is this file one the glyph renderer can use, and does it have the character?
 fallback_usable :: (path: string, code: u32) -> bool {
     Simp.ensure_fonts_are_initted();
     face: FT.FT_Face;
@@ -156,9 +151,6 @@ fallback_job_read :: (job: *Fallback_Job) -> bool {
     return exited;
 }
 
-// Call once per frame: collects the answers of the fontconfig lookups. True if a glyph that was
-// missing is available now (the next frame draws it; a loop that only redraws on change should
-// redraw).
 fonts_poll :: () -> bool {
     changed := false;
     now := seconds_since_init();
@@ -195,10 +187,6 @@ fonts_shutdown :: () {
     }
     array_reset(*g_fallback_jobs);
 }
-
-// ============================================================
-// Layout
-// ============================================================
 
 // Cuts `text` into runs by the font each part is drawn with.
 text_runs :: (font: *Simp.Dynamic_Font, text: string) -> [] Text_Run {
@@ -253,13 +241,11 @@ draw_text_line :: (font: *Simp.Dynamic_Font, x: s64, y: s64, text: string, color
     }
 }
 
-// Breaks at spaces, and inside a word only when the word alone is wider than the box.
-// Never splits a UTF-8 sequence.
 wrap_line :: (lines: *[..] string, font: *Simp.Dynamic_Font, text: string, max_width: s64) {
     if max_width <= 0 { array_add(lines, text); return; }
 
     start := 0;
-    space := -1; // last space that fits on the current line
+    space := -1;
     i := 0;
     while i < text.count {
         next := i + 1;
@@ -293,39 +279,9 @@ layout_lines :: (font: *Simp.Dynamic_Font, text: string, box: s64) -> [] string 
     return lines;
 }
 
-// ============================================================
-// Lua
-// ============================================================
-
-hex_digit :: (c: u8) -> int {
-    if c >= #char "0" && c <= #char "9" return c - #char "0";
-    if c >= #char "a" && c <= #char "f" return c - #char "a" + 10;
-    if c >= #char "A" && c <= #char "F" return c - #char "A" + 10;
-    return -1;
-}
-
-// "#rgb", "#rrggbb" or "#rrggbbaa" (the # is optional).
-parse_hex_color :: (text: string) -> Vector4 {
-    s := text;
-    if s.count && s[0] == #char "#" s = slice(s, 1, s.count - 1);
-    v: [8] int;
-    n := min(s.count, 8);
-    for 0..n - 1 { v[it] = hex_digit(s[it]); if v[it] < 0 return .{1, 1, 1, 1}; }
-    if s.count == 3 return .{cast(float) (v[0] * 17) / 255, cast(float) (v[1] * 17) / 255, cast(float) (v[2] * 17) / 255, 1};
-    if s.count == 6 || s.count == 8 {
-        c: Vector4 = .{1, 1, 1, 1};
-        c.x = cast(float) (v[0] * 16 + v[1]) / 255;
-        c.y = cast(float) (v[2] * 16 + v[3]) / 255;
-        c.z = cast(float) (v[4] * 16 + v[5]) / 255;
-        if s.count == 8 c.w = cast(float) (v[6] * 16 + v[7]) / 255;
-        return c;
-    }
-    return .{1, 1, 1, 1};
-}
-
 // The colour at `first`: a string, or r, g, b and an optional a. Returns where the next
 // argument is.
-text_color :: (L: *Lua.lua_State, first: s32) -> Vector4, s32 {
+lua_text_color :: (L: *Lua.lua_State, first: s32) -> Vector4, s32 {
     if Lua.lua_type(L, first) == LUA_T_STRING return parse_hex_color(Lua.to_string(L, first)), first + 1;
     c := lua_draw_color(L, first);
     return c, first + 4;
@@ -420,8 +376,6 @@ lua_font_metrics :: (L: *Lua.lua_State) -> s32 #c_call {
     return 3;
 }
 
-// Shared by draw.text and draw.text_wrapped. `box_f` is the width to wrap to (0 = never).
-// In normalized window mode x, y, box and the returned w/h are 0..1; font pixel sizes stay as loaded.
 draw_text_common :: (L: *Lua.lua_State, box_at: s32, color_at: s32) -> s32 {
     entry := font_entry(L, 1);
     if !entry return 0;
@@ -440,7 +394,7 @@ draw_text_common :: (L: *Lua.lua_State, box_at: s32, color_at: s32) -> s32 {
     x := cast(s64) x_f;
     y := cast(s64) y_f;
     box := cast(s64) box_f;
-    color, next := text_color(L, color_at);
+    color, next := lua_text_color(L, color_at);
 
     align := "left";
     underline, strike := false, false;

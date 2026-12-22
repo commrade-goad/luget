@@ -736,3 +736,4 @@ graphics_bindings_register :: (L: *Lua.lua_State) {
 
 #import "File";
 GL :: #import "GL";
+#load "shared.jai";
