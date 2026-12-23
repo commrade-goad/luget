@@ -323,13 +323,157 @@ function M.begin(view)
     return f
 end
 
+local ok_systray, systray = pcall(require, "systray")
+
+local function screen_pos(view, x, y)
+    local wx, wy = view.win:get_pos()
+    return math.floor(wx + x), math.floor(wy + y)
+end
+
+local function close_menu()
+    P.menu = nil
+    redraw()
+end
+
+local function open_menu(item, view, x, y)
+    local tree = item:menu()
+    if not tree then
+        item:context_menu(screen_pos(view, x, y))
+        return
+    end
+    P.menu = { item = item, win = view.win, tree = tree, open = {}, x = x, y = y }
+    redraw()
+end
+
+local function tray(f)
+    if not ok_systray then return end
+    local view = V
+    local size, gap = 28 * f.s, 10 * f.s
+    local right = f.X(1792) * V.sw
+    local y = f.Y(96) * V.sh
+
+    local list = {}
+    for _, item in ipairs(systray.items()) do
+        if item.status ~= "Passive" then list[#list + 1] = item end
+    end
+
+    for i = #list, 1, -1 do
+        local item = list[i]
+        local x = right - size
+        local id = "tray-" .. item.key
+        glow(id, x, y, size, size)
+        if item.icon then
+            draw.image(item.icon, x / V.sw, y / V.sh, size / V.sw, size / V.sh)
+        else
+            rect(x, y, size, size, HIT)
+            text(scene.font(MONO, 22 * f.s), (item.title or "?"):sub(1, 1):upper(), x + size / 2, y + 4 * f.s, SOFT, "center")
+        end
+        hit(id, x, y, size, size, {
+            click = function(mx, my)
+                if item.is_menu and item.has_menu then open_menu(item, view, x, y + size + 6 * f.s)
+                else item:activate(screen_pos(view, mx, my)) end
+            end,
+            right = function(mx, my)
+                if item.has_menu then open_menu(item, view, x, y + size + 6 * f.s)
+                else item:context_menu(screen_pos(view, mx, my)) end
+            end,
+            middle = function(mx, my) item:secondary(screen_pos(view, mx, my)) end,
+            scroll = function(d) item:scroll(d < 0 and 1 or -1) end,
+        })
+        right = x - gap
+    end
+end
+
+local function draw_menu(f)
+    local m = P.menu
+    if not m or m.win ~= V.win then return end
+    local s = f.s
+    local fnt = scene.font(MONO, 15 * s)
+    local rh = 26 * s
+    local _, th = font.measure(fnt, "Ag")
+    local ty = math.floor((rh - th) / 2 + 0.5)
+    hit("menu-backdrop", 0, 0, V.sw, V.sh, { click = close_menu, right = close_menu })
+
+    local entries = m.tree.children
+    local x, y = m.x, m.y
+    for level = 1, 8 do
+        local width, height = 0, 8 * s
+        for _, e in ipairs(entries) do
+            if e.separator then
+                height = height + 12 * s
+            else
+                width = math.max(width, (font.measure(fnt, e.label)))
+                height = height + rh
+            end
+        end
+        width = width + 44 * s
+        x = clamp(x, 8 * s, V.sw - width - 8 * s)
+        y = clamp(y, 8 * s, V.sh - height - 8 * s)
+        rect(x - s, y - s, width + 2 * s, height + 2 * s, INK)
+        rect(x, y, width, height, "#fffffff4")
+
+        local opened, opened_y
+        local row_y = y + 4 * s
+        for _, e in ipairs(entries) do
+            if e.separator then
+                rect(x + 8 * s, row_y + 5 * s, width - 16 * s, math.max(1, s), TRACK)
+                row_y = row_y + 12 * s
+            else
+                local id = "menu-" .. e.id
+                if P.hover == id then
+                    if e.submenu and e.enabled then
+                        if m.open[level] ~= e.id then
+                            m.open[level] = e.id
+                            if #e.children == 0 then
+                                local sub = m.item:menu(e.id, 1)
+                                if sub then e.children = sub.children end
+                            end
+                            for i = level + 1, #m.open do m.open[i] = nil end
+                        end
+                    else
+                        for i = level, #m.open do m.open[i] = nil end
+                    end
+                    rect(x + 2 * s, row_y, width - 4 * s, rh, "#00000014")
+                end
+                local color = e.enabled and INK or FAINT
+                if e.toggle and e.checked then
+                    text(fnt, e.toggle == "radio" and "\u{2022}" or "\u{2713}", x + 10 * s, row_y + ty, color)
+                end
+                text(fnt, e.label, x + 32 * s, row_y + ty, color)
+                if e.submenu then text(fnt, ">", x + width - 18 * s, row_y + ty, color) end
+                hit(id, x, row_y, width, rh, {
+                    click = function()
+                        if not e.enabled then return end
+                        if e.submenu then
+                            m.open[level] = e.id
+                        else
+                            m.item:menu_event(e.id)
+                            close_menu()
+                        end
+                    end,
+                })
+                if m.open[level] == e.id then opened, opened_y = e, row_y end
+                row_y = row_y + rh
+            end
+        end
+        if not opened then break end
+        entries = opened.children
+        x, y = x + width, opened_y
+    end
+end
+
+function M.menu_open() return P.menu ~= nil end
+M.close_menu = close_menu
+
 function M.draw(opts)
     opts = opts or {}
     local f = V.f
     top_row(f, opts.workspaces ~= false)
+    if opts.tray then tray(f) end
     media(f)
     volume(f)
     brightness_slider(f)
+    if opts.tray then draw_menu(f) end
 end
 
 M.rect, M.text, M.hit, M.glow, M.pill = rect, text, hit, glow, pill
@@ -361,6 +505,8 @@ function M.update(views, dt)
             if h.drag then P.drag = h; h.drag(mx) end
             redraw()
         end
+        if h and h.right and w:is_mouse_pressed("right") then h.right(mx, my); redraw() end
+        if h and h.middle and w:is_mouse_pressed("middle") then h.middle(mx, my); redraw() end
         if P.drag and w:is_mouse_down("left") then
             P.drag.drag(mx)
             redraw()
@@ -413,7 +559,7 @@ function M.show()
 end
 
 function M.reset()
-    P.hover, P.drag = nil, nil
+    P.hover, P.drag, P.menu = nil, nil, nil
     window.animate(false)
 end
 

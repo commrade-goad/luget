@@ -258,6 +258,7 @@ Recognized `opts` fields:
 | `click_through` | boolean | `false` | `true` disables input (takes precedence over `input`). |
 | `resizable` | boolean | `true` | `false` pins `WM_NORMAL_HINTS` min/max to the current size. |
 | `coords` | string | `"pixels"` | `"pixels"` or `"normalized"`. Invalid value logs and returns `nil`. |
+| `decorations` | boolean | `true` | `false` asks the WM for no frame or title bar (`_MOTIF_WM_HINTS`). |
 | `wm_input` | boolean | `true` | `WM_HINTS.input` focusability hint. `false` creates a non-focus-stealing window (bars, panels). |
 | `desktop` | string or number | none (default `0xFFFFFFFF` for `desktop`/`dock` types) | 0-based EWMH desktop index (negative clamped to `0`), or `"all"` / `"sticky"` for all workspaces (`0xFFFFFFFF`). Other strings log an error. |
 | `sticky` | boolean | `false` | `true` puts the window on all workspaces (`desktop` = `"all"`) and adds the `"sticky"` EWMH state. |
@@ -1979,3 +1980,22 @@ never stall a frame; `pam.available` reports whether the library was found.
   handle has `cancel()`.
 - `pam.check(user, password, opts?) -> ok, message`: blocking variant.
 - `pam.update()`: polls running checks; call from `update(dt)`.
+
+### `require("systray")`
+
+A StatusNotifierItem host (needs `dbus`; no XEmbed). It owns
+`org.kde.StatusNotifierWatcher` when nothing else does and registers as a host
+with the existing one otherwise.
+
+- `systray.start({ on_change = fn }) -> true | false, err`: `on_change()` runs when an item appears,
+  disappears or changes.
+- `systray.items() -> list`: items in registration order. Fields: `key`, `id`, `title`,
+  `status` (`"Active"`, `"Passive"`, `"NeedsAttention"`), `icon` (image handle or `nil`; from
+  `IconPixmap`, else a PNG found through `IconName`), `has_menu`, `is_menu` (left click should open the
+  menu).
+- `item:activate(x, y)`, `item:secondary(x, y)`, `item:context_menu(x, y)`, `item:scroll(delta, orientation?)`:
+  one-way calls to the item.
+- `item:menu() -> entry | nil, err`: the `com.canonical.dbusmenu` tree as
+  `{ id, label, enabled, separator, toggle, checked, submenu, children }` (mnemonic underscores removed,
+  hidden entries dropped). `item:menu_event(id)` sends the click.
+- `systray.stop()`.

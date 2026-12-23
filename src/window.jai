@@ -1346,6 +1346,17 @@ get_window_pos :: (win: *CWindow) -> s32, s32 {
 
 // Allows or prevents user/WM resizing with WM_NORMAL_HINTS. Not resizable pins min and max
 // to the window's current size; resizable removes the constraint.
+set_window_decorations :: (win: *CWindow, enabled: bool) {
+    if !win.display || !win.window return;
+    MWM_HINTS_DECORATIONS :: 2;
+    hints: [5] u64;
+    hints[0] = MWM_HINTS_DECORATIONS;
+    hints[2] = ifx enabled then 1 else 0;
+    atom := XInternAtom(win.display, "_MOTIF_WM_HINTS", False);
+    XChangeProperty(win.display, win.window, atom, atom, 32, PropModeReplace, cast(*u8) hints.data, 5);
+    XFlush(win.display);
+}
+
 set_window_resizable :: (win: *CWindow, resizable: bool) {
     if !win.display || !win.window return;
     win.resizable = resizable;
@@ -1946,6 +1957,7 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
     resizable := true;
     coords := Coord_System.PIXELS;
     wm_input := true;
+    decorations := true;
 
     if has_opts {
         title             = opt_table_string(L, opts_idx, "title", "window");
@@ -1953,6 +1965,7 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
         override_redirect = opt_table_bool(L, opts_idx, "override_redirect", false);
         resizable         = opt_table_bool(L, opts_idx, "resizable", true);
         wm_input          = opt_table_bool(L, opts_idx, "wm_input", true);
+        decorations       = opt_table_bool(L, opts_idx, "decorations", true);
 
         coords_name := opt_table_string(L, opts_idx, "coords", "pixels");
         parsed_coords, coords_ok := parse_coord_system(coords_name);
@@ -2138,6 +2151,7 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
 
     if !resizable set_window_resizable(win, false);
     if !wm_input set_window_wm_input(win, false);
+    if !decorations set_window_decorations(win, false);
 
     // Map only after WM_CLASS, _NET_WM_WINDOW_TYPE, size hints, strut, WM_HINTS and input shape
     // are set so the WM sees them at map time.
@@ -2146,7 +2160,7 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
     return id;
 }
 
-// window.create({ x?, y?, w?, h?, title?, msaa?, fps?, override_redirect?, ewmh_type?, wm_class?, strut?, monitor?, fullscreen?, input?, click_through?, resizable?, coords?, wm_input?, desktop?, sticky?, state? }) -> win | nil
+// window.create({ x?, y?, w?, h?, title?, msaa?, fps?, override_redirect?, ewmh_type?, wm_class?, strut?, monitor?, fullscreen?, input?, click_through?, resizable?, coords?, wm_input?, decorations?, desktop?, sticky?, state? }) -> win | nil
 lua_window_create :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         has_opts := Lua.lua_type(L, 1) == LUA_T_TABLE;

@@ -39,7 +39,7 @@ local function draw_view(view)
     scene.draw_back(f)
     scene.draw_front(f)
     close_button()
-    widgets.draw{ workspaces = true }
+    widgets.draw{ workspaces = true, tray = true }
     w:end_drawing()
 end
 
@@ -49,9 +49,13 @@ function M.render()
 end
 
 function M.update(dt)
+    if ok_systray then systray.update() end
     if not P.open then return end
     for _, view in ipairs(P.views) do
-        if view.win:is_key_pressed("escape") then M.close() return end
+        if view.win:is_key_pressed("escape") then
+            if widgets.menu_open() then widgets.close_menu() else M.close() end
+            return
+        end
     end
     widgets.update(P.views, dt)
 end
@@ -117,6 +121,11 @@ end
 
 function M.start()
     P.vignette = shader.load("shaders/vignette.glsl")
+
+    local ok_systray, systray = pcall(require, "systray")
+    if ok_systray then
+        systray.start{ on_change = function() if P.open then window.request_redraw() end end }
+    end
 
     local ok_dbus, dbus = pcall(require, "dbus")
     if not ok_dbus then return end

@@ -54,8 +54,8 @@
 ### ;;WORK;; REST
 
 * [x] pipewire builtin module
-* [ ] update the LUA_API.md file since there is couple of changes.
+* [x] update the LUA_API.md file since there is couple of changes.
+* [x] systray.
 * [ ] Worker threads later, when something needs them.
 * [ ] decide if PAM will use fork or threading if threading is added.
-* [ ] systray.
 * [ ] animation/spring helpers + `dt` clamp, string-ID widget state (`hot` / `active` / `focused`), reusable GLSL shader pack.
