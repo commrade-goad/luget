@@ -15,6 +15,7 @@ local MINUTE_WAKE_SLACK_IN_SECONDS = 0.05
 wallpaper_state = wallpaper_state or {
     views = {},
     last_displayed_minute = nil,
+    wallpaper_need_redraw = false,
 }
 local state = wallpaper_state
 
@@ -48,7 +49,12 @@ end
 function init()
     scene.load()
     create_wallpaper_views()
-    battery.start({ on_change = function() window.request_redraw() end })
+    battery.start({
+          on_change = function()
+             state.wallpaper_need_redraw = true
+             window.request_redraw()
+          end
+    })
     idle_inhibit.start({
         on_change = function() window.request_redraw() end,
         on_lock = lock.lock,
@@ -69,6 +75,7 @@ function on_monitors_changed()
     create_wallpaper_views()
     popup.on_monitors_changed()
     lock.on_monitors_changed()
+    state.wallpaper_need_redraw = true
     window.request_redraw()
 end
 
@@ -85,8 +92,9 @@ function update(delta_time_in_seconds)
 
     local current_minute = os.date("%H:%M")
     if current_minute ~= state.last_displayed_minute then
-        state.last_displayed_minute = current_minute
-        window.request_redraw()
+       state.last_displayed_minute = current_minute
+       state.wallpaper_need_redraw = true
+       window.request_redraw()
     end
     window.wake_in(60 - (os.time() % 60) + MINUTE_WAKE_SLACK_IN_SECONDS)
 end
@@ -104,11 +112,18 @@ function render()
     if lock.is_locked() then
         lock.render()
     elseif popup.is_open() then
+        if state.wallpaper_needs_redraw then
+            for _, view in ipairs(state.views) do
+                draw_wallpaper_view(view)
+            end
+            state.wallpaper_needs_redraw = false
+        end
         popup.render()
     else
         for _, view in ipairs(state.views) do
             draw_wallpaper_view(view)
         end
+        state.wallpaper_needs_redraw = false
     end
 end
 
