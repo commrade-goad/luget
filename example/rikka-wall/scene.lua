@@ -82,6 +82,10 @@ function M.measure_text_width(font_handle, text_string)
     return text_width or 0
 end
 
+function M.get_wallpaper_image()
+    return resources.wallpaper_image_handle
+end
+
 function M.load()
     local loaded_image_handle, loaded_width, loaded_height = image.load(WALLPAPER_IMAGE_PATH)
     resources.wallpaper_image_handle = loaded_image_handle

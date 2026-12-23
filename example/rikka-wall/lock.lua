@@ -27,15 +27,18 @@ local STACK_RAISE_INTERVAL_IN_SECONDS = 1.0
 local SLEEP_LOCK_RELEASE_DELAY_IN_SECONDS = 0.5
 
 local COLOR_ERROR = "#b3261e"
-local COLOR_BOX_BACKGROUND = "#ffffffee"
+
+local GLASS_BLUR_SHADER_PATH = "shaders/glass_blur.glsl"
+local GLASS_BLUR_RADIUS_IN_PIXELS = 6
+local COLOR_BOX_BACKGROUND = "#ffffffea"
 
 local PASSWORD_BOX_WIDTH_AT_REFERENCE = 440
 local PASSWORD_BOX_PADDING_AT_REFERENCE = 20
 local PASSWORD_BOX_ROW_GAP_AT_REFERENCE = 10
 local PASSWORD_BOX_UNDERLINE_GAP_AT_REFERENCE = 8
 local PASSWORD_BOX_BORDER_THICKNESS_AT_REFERENCE = 2
-local PASSWORD_HEADER_FONT_SIZE_AT_REFERENCE = 20
-local PASSWORD_FIELD_FONT_SIZE_AT_REFERENCE = 30
+local PASSWORD_HEADER_FONT_SIZE_AT_REFERENCE = 30
+local PASSWORD_FIELD_FONT_SIZE_AT_REFERENCE = 20
 local PASSWORD_ERROR_FONT_SIZE_AT_REFERENCE = 18
 
 -- Persists across hot reloads so reloading while locked never unlocks the session.
@@ -54,6 +57,7 @@ lock_screen_state = lock_screen_state or {
     has_started_logind = false,
     sleep_delay_inhibitor = nil,
     sleep_inhibitor_release_time = nil,
+    glass_blur_shader_handle = nil,
 }
 local state = lock_screen_state
 
@@ -175,16 +179,16 @@ local function draw_password_box(frame)
     local box_x = scene.round_to_nearest_pixel((frame.window_width_in_pixels - box_width) * 0.5)
     local box_y = scene.round_to_nearest_pixel((frame.window_height_in_pixels - box_height) * 0.5)
 
-    draw.rect(box_x, box_y, box_width, box_height, COLOR_BOX_BACKGROUND)
-    draw.rect_outline(box_x, box_y, box_width, box_height, border_thickness, widgets.COLOR_INK)
+    widgets.draw_hover_glow("password-box", box_x, box_y, box_width, box_height)
+    widgets.register_hit_region("password-box", box_x, box_y, box_width, box_height, {})
 
     layout.begin_column({
-        x = box_x,
-        y = box_y,
-        w = box_width,
-        h = box_height,
-        padding = box_padding,
-        gap = row_gap,
+          x = box_x,
+          y = box_y,
+          w = box_width,
+          h = box_height,
+          padding = box_padding,
+          gap = row_gap,
     })
     layout.item({ id = "header", h = header_height })
     layout.item({ id = "field", h = field_height + underline_gap + border_thickness })
@@ -194,6 +198,21 @@ local function draw_password_box(frame)
     local field_box = box_rows.by_id.field
 
     draw.push_clip(box_x, box_y, box_width, box_height)
+
+    if state.glass_blur_shader_handle and frame.has_valid_wallpaper then
+       shader.use(state.glass_blur_shader_handle)
+       shader.set_texture(state.glass_blur_shader_handle, "tex", scene.get_wallpaper_image(), 0)
+       shader.set_float(state.glass_blur_shader_handle, "radius_px", GLASS_BLUR_RADIUS_IN_PIXELS)
+       draw.shader_rect(
+          frame.wallpaper_draw_x,
+          frame.wallpaper_draw_y,
+          frame.wallpaper_draw_width,
+          frame.wallpaper_draw_height
+       )
+       shader.reset()
+    end
+    draw.rect(box_x, box_y, box_width, box_height, COLOR_BOX_BACKGROUND)
+
     draw.text(header_font, current_username, header_box.x, header_box.y, widgets.COLOR_SOFT)
 
     if state.error_message ~= "" and window.get_time() < state.error_message_expire_time then
@@ -207,13 +226,7 @@ local function draw_password_box(frame)
     else
         draw.text(field_font, string.rep("*", character_count), field_box.x, field_box.y, widgets.COLOR_INK)
     end
-    draw.rect(
-        field_box.x,
-        field_box.y + field_height + underline_gap,
-        field_box.w,
-        border_thickness,
-        widgets.COLOR_TRACK
-    )
+
     draw.pop_clip()
 end
 
@@ -391,24 +404,25 @@ local function start_logind_integration()
 end
 
 function M.start(options)
-    options = options or {}
-    state.popup_controller = options.popup_controller
-    if state.popup_controller then
-        state.popup_controller.should_block_open = M.is_locked
-    end
+   options = options or {}
+   state.glass_blur_shader_handle = shader.load(GLASS_BLUR_SHADER_PATH)
+   state.popup_controller = options.popup_controller
+   if state.popup_controller then
+      state.popup_controller.should_block_open = M.is_locked
+   end
 
-    if not state.dbus_connection and is_dbus_available then
-        local bus = dbus_module.connect("session")
-        if bus and bus:request_name(LOCK_DBUS_NAME) then
-            bus:on_method(LOCK_DBUS_PATH, LOCK_DBUS_INTERFACE, "Lock", function() M.lock() end)
-            bus:on_method(LOCK_DBUS_PATH, LOCK_DBUS_INTERFACE, "IsLocked", function() return "b", state.is_locked end)
-            state.dbus_connection = bus
-        elseif bus then
-            bus:close()
-            io.stderr:write("lock: " .. LOCK_DBUS_NAME .. " is already owned by another process\n")
-        end
-    end
-    start_logind_integration()
+   if not state.dbus_connection and is_dbus_available then
+      local bus = dbus_module.connect("session")
+      if bus and bus:request_name(LOCK_DBUS_NAME) then
+         bus:on_method(LOCK_DBUS_PATH, LOCK_DBUS_INTERFACE, "Lock", function() M.lock() end)
+         bus:on_method(LOCK_DBUS_PATH, LOCK_DBUS_INTERFACE, "IsLocked", function() return "b", state.is_locked end)
+         state.dbus_connection = bus
+      elseif bus then
+         bus:close()
+         io.stderr:write("lock: " .. LOCK_DBUS_NAME .. " is already owned by another process\n")
+      end
+   end
+   start_logind_integration()
 end
 
 function M.shutdown()
