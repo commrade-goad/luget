@@ -30,7 +30,7 @@ below is added on top of those standard libraries.
 16. [`shader` module](#shader-module)
 17. [`buffer` module](#buffer-module)
 18. [Built-in `require("surface")`](#built-in-requiresurface)
-19. [Built-in `require("utf8")` / global `utf8`](#built-in-requireutf8--global-utf8)
+19. [Built-in `require("utf8")`](#built-in-requireutf8)
 20. [Built-in `require("textbox")`](#built-in-requiretextbox)
 21. [`proc` module](#proc-module)
 22. [`loop` module](#loop-module)
@@ -59,13 +59,11 @@ The following modules are created as globals at startup:
 - `buffer`
 - `proc`
 - `loop`
-- `utf8` (also available with `require("utf8")`)
 
-The following are only loaded with `require`:
+The following are loaded on demand with `require` rather than created as globals:
 
-- `require("surface")`, `require("textbox")` (preloaded)
-- Embedded Lua modules compiled into the luget executable: `battery`,
-  `brightness`, `dbus`, `idle_inhibit`, `layout`, `logind`, `mpris`, `pam`,
+- Embedded Lua modules: `surface`, `textbox`, `utf8`, `battery`, `brightness`,
+  `dbus`, `idle_inhibit`, `layout`, `logind`, `mpris`, `pam`, `pipewire`,
   `sysfs`, `xss`. See [Embedded Lua modules](#embedded-lua-modules).
 - Any normal Lua files next to the script or on the standard Lua `package.path`.
 
@@ -152,12 +150,14 @@ Other loop behavior:
   - `shader.load(path, ...)`
   - `font.load(path, ...)` (when the name looks like a file path)
   - `require(name)`
-- `require` searches `package.preload` (`surface`, `textbox`, `utf8`), then
-  files next to the script and `package.path`, and finally the embedded Lua
-  modules compiled into the executable. A file of the same name found earlier
-  overrides an embedded module. Embedded modules have no backing file, are
-  loaded once per process, and keep their state (D-Bus connections, watchers,
-  FFI declarations) across script reloads; they are never hot reloaded.
+- `require` checks `package.preload` first, then the normal Lua searchers
+  (including the script-directory paths prepended to `package.path`), and finally
+  the engine's embedded-module searcher. Embedded modules include `surface`,
+  `textbox`, and `utf8`; they are not inserted into `package.preload`. A same-named
+  Lua file found by an earlier searcher overrides an embedded module. Embedded
+  modules have no backing file, are loaded once per process, and keep their state
+  (D-Bus connections, watchers, FFI declarations) across script reloads; they are
+  never hot reloaded.
 - The engine wraps `require` to track which module required which. When a
   required file changes, only that module and the modules that (directly or
   indirectly) require it are invalidated (`package.loaded` cleared), then the
@@ -1243,8 +1243,8 @@ No return.
 
 ## Built-in `require("surface")`
 
-A convenience wrapper around a buffer + optional shader, preloaded as a Lua
-module in `package.preload["surface"]`.
+A convenience wrapper around a buffer and optional shader, loaded on demand as
+an embedded Lua module with `require("surface")`.
 
 ```lua
 local Surface = require("surface")
@@ -1329,12 +1329,12 @@ again is safe; does not destroy the shader handle.
 
 ---
 
-## Built-in `require("utf8")` / global `utf8`
+## Built-in `require("utf8")`
 
-Because LuaJIT does not include a `utf8` library, the engine supplies one. It is
-available both as the global `utf8` and as `require("utf8")`. Functions operate
-on byte strings and move by whole UTF-8 characters; malformed bytes count as
-single characters.
+Because LuaJIT does not include a `utf8` library, the engine supplies one as an
+embedded module loaded with `require("utf8")` (it is not installed as a global).
+Functions operate on byte strings and move by whole UTF-8 characters; malformed
+bytes count as single characters.
 
 ### `utf8.len(s) -> integer`
 
@@ -1380,9 +1380,9 @@ or `nil` if there is no byte at that index.
 
 ## Built-in `require("textbox")`
 
-A small editable single-line/multiline text state helper preloaded in
-`package.preload["textbox"]`. It does not create a window or draw automatically;
-you call `update(win)` and `draw(...)` in your script.
+A small editable single-line/multiline text state helper loaded on demand as
+an embedded module with `require("textbox")`. It does not create a window or
+draw automatically; you call `update(win)` and `draw(...)` in your script.
 
 ```lua
 local TextBox = require("textbox")
@@ -1695,8 +1695,9 @@ ignored; valid names are OR-combined into `_NET_WM_WINDOW_TYPE`.
 
 ## Embedded Lua modules
 
-These modules are compiled into the luget executable by `embedded_libs.jai` and
-loaded with `require("<name>")`; no files need to be shipped beside the script.
+These modules are embedded into the luget executable at build time by
+`src/stdlib.jai`, which reads the Lua files in `src/battery/`, and are loaded
+with `require("<name>")`; no files need to be shipped beside the script.
 They are loaded once per process and keep their state across script hot reloads.
 A Lua file of the same name found earlier by `require` overrides an embedded
 module. Many of them use `ffi.cdef` and `loop.watch_fd`, so they work with the
@@ -1739,6 +1740,88 @@ Backlight and keyboard backlight read/write via sysfs, logind, or
 - `brightness.ddc_get([opts], cb)` / `brightness.ddc_set(percent, [opts], cb)`:
   async external-monitor DDC via `ddcutil`; `opts.display` selects a display.
   Callbacks receive `(percent, max)` and `(ok)` respectively.
+
+### `require("pipewire")`
+
+Control the default PipeWire/PulseAudio output (sink), input (source), and
+available audio devices. The module prefers `wpctl` (WirePlumber) and falls
+back to `pactl` for sink/source volume and mute. Reads and writes are normally
+launched as asynchronous `proc.exec` jobs; `read_sync` is the blocking
+exception. Change notifications use `pactl subscribe` when available and
+otherwise fall back to polling.
+
+The common state table returned by reads and `get` has these fields:
+
+- `volume`: linear volume level (for example, `0.4` means 40%).
+- `percent`: rounded percentage.
+- `muted`: boolean.
+
+- `pipewire.backend() -> "wpctl" | "pactl" | nil`: detects the available command
+  once and caches the result. `wpctl` is preferred.
+- `pipewire.get([kind]) -> state | nil`: returns the cached state for `"sink"`
+  (default output) or `"source"` (default input). It does not perform a read.
+- `pipewire.read_sync([target]) -> state | nil, err`: performs one blocking read
+  with a two-second command timeout. `target` may be omitted or be `"sink"`,
+  `"source"`, a `wpctl` node ID, or a node name. Successful reads of the default
+  sink/source update the cache; arbitrary node reads do not. With the `pactl`
+  backend, arbitrary node targets are not supported.
+- `pipewire.read([target], [callback])`: performs one asynchronous read. The
+  callback receives `(state | nil, err)`. `target` follows the same rules as
+  `read_sync`; the callback is optional. Successful default sink/source reads
+  update the cache and may trigger `on_change`.
+- `pipewire.refresh()`: asynchronously reads both the default sink and source.
+  Overlapping refreshes are coalesced so an in-flight refresh is followed by at
+  most one additional refresh.
+- `pipewire.set_volume(level, opts?) -> number`: asynchronously sets the target
+  volume and immediately returns the clamped level. `level` is clamped to
+  `0..opts.limit` (default limit `1.0`). `opts.target` is `"sink"` (default),
+  `"source"`, or a `wpctl` node ID/name; `opts.unmute` defaults to `true`.
+  Writes to the same target are coalesced, retaining the latest requested
+  level. For the default sink/source, the cached state is updated optimistically
+  and refreshed after the write. Node targets require `wpctl`.
+- `pipewire.adjust(delta, opts?) -> number | nil`: adds `delta` to the current
+  target volume and delegates to `set_volume`. It uses the cached state first,
+  otherwise performs a synchronous read; returns `nil` if no state is available.
+- `pipewire.set_mute(state, opts?) -> boolean`: asynchronously sets mute state
+  on `opts.target` (same target rules as `set_volume`). `state` is a boolean or
+  `"toggle"`. Returns `false` when the selected backend cannot perform the
+  operation (for example, a node target with the `pactl` backend); otherwise
+  returns `true` after scheduling the command. Cached default sink/source state
+  is updated optimistically.
+- `pipewire.toggle_mute(opts?) -> boolean`: shorthand for
+  `pipewire.set_mute("toggle", opts)`.
+- `pipewire.devices([callback])`: asynchronously lists sinks and sources using
+  `wpctl status`. The callback receives
+  `({ sinks = { device, ... }, sources = { device, ... } } | nil, err)`;
+  each device has `id`, `name`, `default`, and may include `volume` and `muted`.
+  This operation requires `wpctl`; the callback receives an error when it is
+  unavailable or no devices could be parsed.
+- `pipewire.set_default(id, [callback])`: selects the default device using
+  `wpctl set-default`. The callback receives `(ok, err?)`; the module then
+  refreshes sink/source state. This operation requires `wpctl`.
+- `pipewire.start(opts?) -> boolean`: starts monitoring. `opts.on_change` is
+  called as `on_change(state, kind)`, where `state` contains the cached `sink`
+  and `source` states and `kind` is the one that changed (`"sink"` or
+  `"source"`). `opts.events` defaults to `true` and enables the
+  `pactl subscribe` event stream; set it to `false` to disable events.
+  `opts.poll` defaults to `5` seconds and is used when the event stream is
+  unavailable or disabled. An initial asynchronous refresh
+  is started. Returns `true` if the event stream is running, or `false` if the
+  module will rely on polling.
+- `pipewire.update()`: call from `update(dt)`. When `on_change` is installed,
+  retries a dropped event stream; when no event stream is running, refreshes on
+  the polling interval. It uses `window.wake_in` to schedule the next wake when
+  an `on_change` callback is installed.
+- `pipewire.stop()`: closes the event stream and removes the change callback.
+
+The parser helpers are also exported for testing or custom command output:
+
+- `pipewire.parse_wpctl_volume(text) -> state | nil`: parses `wpctl get-volume`
+  output.
+- `pipewire.parse_pactl(volume_text, mute_text) -> state | nil`: parses
+  `pactl` volume and mute output.
+- `pipewire.parse_status(text) -> { sinks, sources }`: parses the audio section
+  of `wpctl status` into device tables.
 
 ### `require("sysfs")`
 
