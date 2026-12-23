@@ -1,299 +1,429 @@
--- The lock screen: the popup's scene and widgets with a password box in the middle. The password is
--- checked through PAM with the `common-auth` / `common-account` services every Debian-style system
--- already has, so no file of your own goes in /etc/pam.d (change PAM_SERVICE below for Arch: "system-auth").
+-- Lock screen sharing the wallpaper scene and non-workspace widgets with a centered password box.
+-- Uses PAM (common-auth / common-account on Debian). Keeps the password in a zeroable FFI char[?]
+-- buffer instead of a Lua string (or textbox) so bytes can be wiped immediately after use.
 --
---   lock.start(opts)        once, from init(): the D-Bus service and logind
---   lock.update(dt)         from update(dt)
---   lock.render()           from render()
---   lock.on_monitors_changed()
---   lock.lock() / lock.is_locked()     there is no unlock call: only the password unlocks
---
--- Ways to lock it (an idle daemon sends one of them):
 --   dbus-send --session --type=method_call --dest=org.rikka.Lock /org/rikka/Lock org.rikka.Lock.Lock
 --   dbus-send --session --type=method_call --dest=org.freedesktop.ScreenSaver /org/freedesktop/ScreenSaver org.freedesktop.ScreenSaver.Lock
---   loginctl lock-session          (logind's Lock signal)
--- and it locks by itself before the machine suspends (logind PrepareForSleep).
---
--- While locked the windows are override-redirect (the window manager cannot touch them), raised again
--- every second, and the keyboard and pointer are grabbed, so no other program sees a key or a click.
--- Keys typed reach this script as text; Lua strings cannot be wiped, so a typed password may stay in
--- memory until the garbage collector runs, but it is zeroed in the buffer we keep and in the PAM child.
+--   loginctl lock-session
 
 local ffi = require("ffi")
+local layout = require("layout")
 local pam = require("pam")
 local scene = require("scene")
 local widgets = require("widgets")
 
-local PAM_SERVICE = "common-auth"
+local is_dbus_available, dbus_module = pcall(require, "dbus")
+local is_logind_available, logind_module = pcall(require, "logind")
+
+local PAM_AUTH_SERVICE = "common-auth"
 local PAM_ACCOUNT_SERVICE = "common-account"
-local MAX_PASSWORD = 255
-local ERROR_SECONDS = 3
-local ERROR_COLOR = "#b3261e"
+local LOCK_DBUS_NAME = "org.rikka.Lock"
+local LOCK_DBUS_PATH = "/org/rikka/Lock"
+local LOCK_DBUS_INTERFACE = "org.rikka.Lock"
 
--- Survives a hot reload (a reload while locked must not unlock: the windows stay).
-lock_state = lock_state or {
-    views = {}, locked = false, grabbed = false,
-    buf = ffi.new("char[?]", MAX_PASSWORD + 1), len = 0,
-    checking = false, message = "", message_until = 0, t = 0, next_raise = 0,
+local MAXIMUM_PASSWORD_BYTES = 255
+local ERROR_DISPLAY_SECONDS = 3.0
+local STACK_RAISE_INTERVAL_IN_SECONDS = 1.0
+local SLEEP_LOCK_RELEASE_DELAY_IN_SECONDS = 0.5
+
+local COLOR_ERROR = "#b3261e"
+local COLOR_BOX_BACKGROUND = "#ffffffee"
+
+local PASSWORD_BOX_WIDTH_AT_REFERENCE = 440
+local PASSWORD_BOX_PADDING_AT_REFERENCE = 20
+local PASSWORD_BOX_ROW_GAP_AT_REFERENCE = 10
+local PASSWORD_BOX_UNDERLINE_GAP_AT_REFERENCE = 8
+local PASSWORD_BOX_BORDER_THICKNESS_AT_REFERENCE = 2
+local PASSWORD_HEADER_FONT_SIZE_AT_REFERENCE = 20
+local PASSWORD_FIELD_FONT_SIZE_AT_REFERENCE = 30
+local PASSWORD_ERROR_FONT_SIZE_AT_REFERENCE = 18
+
+-- Persists across hot reloads so reloading while locked never unlocks the session.
+lock_screen_state = lock_screen_state or {
+    views = {},
+    is_locked = false,
+    is_input_grabbed = false,
+    password_buffer = ffi.new("char[?]", MAXIMUM_PASSWORD_BYTES + 1),
+    password_byte_length = 0,
+    is_checking_password = false,
+    error_message = "",
+    error_message_expire_time = 0,
+    next_stack_raise_time = 0,
+    popup_controller = nil,
+    dbus_connection = nil,
+    has_started_logind = false,
+    sleep_delay_inhibitor = nil,
+    sleep_inhibitor_release_time = nil,
 }
-local L = lock_state
+local state = lock_screen_state
 
+local current_username = pam.user() or "?"
 local M = {}
-local user = pam.user() or "?"
-local popup
 
-function M.is_locked() return L.locked end
+function M.is_locked()
+    return state.is_locked
+end
 
 -- ============================================================
--- The password
+-- Password buffer (FFI bytes wiped with ffi.fill)
 -- ============================================================
 
-local function wipe()
-    ffi.fill(L.buf, MAX_PASSWORD + 1, 0)
-    L.len = 0
+local function wipe_password_buffer()
+    ffi.fill(state.password_buffer, MAXIMUM_PASSWORD_BYTES + 1, 0)
+    state.password_byte_length = 0
 end
 
-local function append(text)
-    for i = 1, #text do
-        if L.len >= MAX_PASSWORD then return end
-        L.buf[L.len] = text:byte(i)
-        L.len = L.len + 1
+local function append_utf8_bytes(text_bytes)
+    for byte_index = 1, #text_bytes do
+        if state.password_byte_length >= MAXIMUM_PASSWORD_BYTES then return end
+        state.password_buffer[state.password_byte_length] = text_bytes:byte(byte_index)
+        state.password_byte_length = state.password_byte_length + 1
     end
 end
 
-local function backspace()
-    while L.len > 0 do
-        L.len = L.len - 1
-        local b = L.buf[L.len]
-        L.buf[L.len] = 0
-        if b < 0x80 or b >= 0xC0 then break end
+local function remove_last_utf8_character()
+    while state.password_byte_length > 0 do
+        state.password_byte_length = state.password_byte_length - 1
+        local removed_byte = state.password_buffer[state.password_byte_length]
+        state.password_buffer[state.password_byte_length] = 0
+        if removed_byte < 0x80 or removed_byte >= 0xC0 then break end
     end
 end
 
-local function characters()
-    local n = 0
-    for i = 0, L.len - 1 do
-        local b = L.buf[i]
-        if b < 0x80 or b >= 0xC0 then n = n + 1 end
+local function count_utf8_characters()
+    local character_count = 0
+    for byte_index = 0, state.password_byte_length - 1 do
+        local byte_value = state.password_buffer[byte_index]
+        if byte_value < 0x80 or byte_value >= 0xC0 then
+            character_count = character_count + 1
+        end
     end
-    return n
+    return character_count
 end
 
-local function unlock()
-    L.locked = false
-    wipe()
-    for _, v in ipairs(L.views) do
-        v.win:ungrab_input()
-        v.win:destroy()
+local function unlock_session()
+    state.is_locked = false
+    wipe_password_buffer()
+    for _, view in ipairs(state.views) do
+        view.win:ungrab_input()
+        view.win:destroy()
     end
-    L.views, L.grabbed, L.checking, L.message = {}, false, false, ""
+    state.views = {}
+    state.is_input_grabbed = false
+    state.is_checking_password = false
+    state.error_message = ""
     widgets.reset()
     window.request_redraw()
 end
 
-local function submit()
-    if L.checking or L.len == 0 then return end
-    local password = ffi.new("char[?]", L.len + 1)     -- zeroed by pam.start right after the fork
-    ffi.copy(password, L.buf, L.len)
-    wipe()
-    L.checking, L.message = true, ""
-    pam.start(user, password, { service = PAM_SERVICE, account_service = PAM_ACCOUNT_SERVICE }, function(ok, message)
-        L.checking = false
-        if ok then
-            unlock()
-        else
-            L.message = (message and message ~= "") and message or "Authentication failure"
-            L.message_until = L.t + ERROR_SECONDS
-            window.request_redraw()
+local function submit_password()
+    if state.is_checking_password or state.password_byte_length == 0 then return end
+    local forked_password_buffer = ffi.new("char[?]", state.password_byte_length + 1)
+    ffi.copy(forked_password_buffer, state.password_buffer, state.password_byte_length)
+    wipe_password_buffer()
+
+    state.is_checking_password = true
+    state.error_message = ""
+    pam.start(
+        current_username,
+        forked_password_buffer,
+        { service = PAM_AUTH_SERVICE, account_service = PAM_ACCOUNT_SERVICE },
+        function(is_authenticated, failure_message)
+            state.is_checking_password = false
+            if is_authenticated then
+                unlock_session()
+            else
+                state.error_message = (failure_message and failure_message ~= "")
+                    and failure_message
+                    or "Authentication failure"
+                state.error_message_expire_time = window.get_time() + ERROR_DISPLAY_SECONDS
+                window.request_redraw()
+            end
         end
-    end)
+    )
     window.request_redraw()
 end
 
 -- ============================================================
--- Drawing
+-- Drawing (all pixel coordinates)
 -- ============================================================
 
-local function password_box(f)
-    local s, sw, sh = f.s, f.sw, f.sh
-    local w, h = 440 * s, 112 * s
-    local x, y = (sw - w) / 2, (sh - h) / 2
-    local white, ink, soft, faint = "#ffffffee", widgets.INK, widgets.SOFT, widgets.FAINT
+local function draw_password_box(frame)
+    local ui_scale = frame.ui_scale_factor
+    local box_width = scene.round_to_nearest_pixel(PASSWORD_BOX_WIDTH_AT_REFERENCE * ui_scale)
+    local box_padding = scene.round_to_nearest_pixel(PASSWORD_BOX_PADDING_AT_REFERENCE * ui_scale)
+    local row_gap = scene.round_to_nearest_pixel(PASSWORD_BOX_ROW_GAP_AT_REFERENCE * ui_scale)
+    local underline_gap = scene.round_to_nearest_pixel(PASSWORD_BOX_UNDERLINE_GAP_AT_REFERENCE * ui_scale)
+    local border_thickness = math.max(1, scene.round_to_nearest_pixel(PASSWORD_BOX_BORDER_THICKNESS_AT_REFERENCE * ui_scale))
 
-    widgets.rect(x, y, w, h, white)
-    local line = math.max(1, math.floor(2 * s))
-    widgets.rect(x, y, w, line, ink)
-    widgets.rect(x, y + h - line, w, line, ink)
-    widgets.rect(x, y, line, h, ink)
-    widgets.rect(x + w - line, y, line, h, ink)
+    local header_font_size = PASSWORD_HEADER_FONT_SIZE_AT_REFERENCE * ui_scale
+    local field_font_size = PASSWORD_FIELD_FONT_SIZE_AT_REFERENCE * ui_scale
+    local error_font_size = PASSWORD_ERROR_FONT_SIZE_AT_REFERENCE * ui_scale
+    local header_font = scene.get_font(scene.FONT_FAMILY_MONO, header_font_size)
+    local field_font = scene.get_font(scene.FONT_FAMILY_MONO, field_font_size)
+    local error_font = scene.get_font(scene.FONT_FAMILY_MONO, error_font_size)
 
-    local pad = 20 * s
-    widgets.text(scene.font(scene.FONT_MONO, 20 * s), user, x + pad, y + 14 * s, soft)
+    local header_height = scene.round_to_nearest_pixel(scene.measure_line_height(header_font, header_font_size))
+    local field_height = scene.round_to_nearest_pixel(scene.measure_line_height(field_font, field_font_size))
+    local box_height = box_padding * 2
+        + header_height
+        + row_gap
+        + field_height
+        + underline_gap
+        + border_thickness
 
-    local field = scene.font(scene.FONT_MONO, 30 * s)
-    local n = characters()
-    if n == 0 then
-        widgets.text(field, L.checking and "checking..." or "password", x + pad, y + 42 * s, faint)
+    local box_x = scene.round_to_nearest_pixel((frame.window_width_in_pixels - box_width) * 0.5)
+    local box_y = scene.round_to_nearest_pixel((frame.window_height_in_pixels - box_height) * 0.5)
+
+    draw.rect(box_x, box_y, box_width, box_height, COLOR_BOX_BACKGROUND)
+    draw.rect_outline(box_x, box_y, box_width, box_height, border_thickness, widgets.COLOR_INK)
+
+    layout.begin_column({
+        x = box_x,
+        y = box_y,
+        w = box_width,
+        h = box_height,
+        padding = box_padding,
+        gap = row_gap,
+    })
+    layout.item({ id = "header", h = header_height })
+    layout.item({ id = "field", h = field_height + underline_gap + border_thickness })
+    local box_rows = layout.end_layout()
+
+    local header_box = box_rows.by_id.header
+    local field_box = box_rows.by_id.field
+
+    draw.push_clip(box_x, box_y, box_width, box_height)
+    draw.text(header_font, current_username, header_box.x, header_box.y, widgets.COLOR_SOFT)
+
+    if state.error_message ~= "" and window.get_time() < state.error_message_expire_time then
+        draw.text(error_font, state.error_message, header_box.x + header_box.w, header_box.y, COLOR_ERROR, { align = "right" })
+    end
+
+    local character_count = count_utf8_characters()
+    if character_count == 0 then
+        local placeholder = state.is_checking_password and "checking..." or "password"
+        draw.text(field_font, placeholder, field_box.x, field_box.y, widgets.COLOR_FAINT)
     else
-        widgets.text(field, string.rep("*", n), x + pad, y + 42 * s, ink)
+        draw.text(field_font, string.rep("*", character_count), field_box.x, field_box.y, widgets.COLOR_INK)
     end
-    widgets.rect(x + pad, y + 86 * s, w - 2 * pad, line, widgets.TRACK)
-
-    if L.message ~= "" and L.t < L.message_until then
-        widgets.text(scene.font(scene.FONT_MONO, 18 * s), L.message, x + w - pad, y + 16 * s, ERROR_COLOR, "right")
-    end
+    draw.rect(
+        field_box.x,
+        field_box.y + field_height + underline_gap,
+        field_box.w,
+        border_thickness,
+        widgets.COLOR_TRACK
+    )
+    draw.pop_clip()
 end
 
-local function draw_view(view)
-    local w = view.win
-    local f = widgets.begin(view)
-    if not f then return end
-    w:begin_drawing(1, 1, 1, 1)
-    scene.draw_back(f)
-    scene.draw_front(f)
-    widgets.draw{ workspaces = false }   -- no switching workspaces from a locked screen
-    password_box(f)
-    w:end_drawing()
+local function draw_lock_view(view)
+    local target_window = view.win
+    local frame = widgets.begin_frame(view)
+    if not frame then return end
+
+    target_window:begin_drawing(1, 1, 1, 1)
+    local below_scene_text_y = scene.draw_back_layer(frame)
+    scene.draw_front_layer(frame)
+    widgets.draw(below_scene_text_y, { show_workspaces = false, show_tray = false })
+    draw_password_box(frame)
+    target_window:end_drawing()
 end
 
 function M.render()
-    if not L.locked then return end
-    for _, view in ipairs(L.views) do draw_view(view) end
-end
-
--- ============================================================
--- Windows, grab, keys
--- ============================================================
-
-local function create_views()
-    for _, v in ipairs(L.views) do v.win:ungrab_input(); v.win:destroy() end
-    L.views, L.grabbed = {}, false
-    for _, m in ipairs(monitor.get_all()) do
-        local win = window.create({
-            x = m.x, y = m.y, w = m.w, h = m.h,
-            title = "lock " .. (m.name or m.id),
-            wm_class = { "lock", "Rikka" },
-            override_redirect = true,
-            coords = "normalized",
-        })
-        if win then L.views[#L.views + 1] = { win = win, hits = {} } end
+    if not state.is_locked then return end
+    for _, view in ipairs(state.views) do
+        draw_lock_view(view)
     end
 end
 
-local function try_grab()
-    local first = L.views[1]
-    if not first then return end
-    first.win:focus()
-    L.grabbed = first.win:grab_input()
+-- ============================================================
+-- Lock windows, input grabbing, and event handling
+-- ============================================================
+
+local function create_lock_views()
+    for _, view in ipairs(state.views) do
+        view.win:ungrab_input()
+        view.win:destroy()
+    end
+    state.views = {}
+    state.is_input_grabbed = false
+
+    for _, monitor_info in ipairs(monitor.get_all()) do
+        local lock_window = window.create({
+            x = monitor_info.x,
+            y = monitor_info.y,
+            w = monitor_info.w,
+            h = monitor_info.h,
+            title = "lock " .. (monitor_info.name or monitor_info.id),
+            wm_class = { "lock", "Rikka" },
+            override_redirect = true,
+            coords = "pixels",
+        })
+        if lock_window then
+            lock_window:set_cursor("default")
+            state.views[#state.views + 1] = { win = lock_window, hit_regions = {} }
+        end
+    end
+end
+
+local function attempt_input_grab()
+    local primary_view = state.views[1]
+    if not primary_view then return end
+    primary_view.win:focus()
+    state.is_input_grabbed = primary_view.win:grab_input()
 end
 
 function M.lock()
-    if L.locked then return end
-    if popup and popup.is_open() then popup.close() end
-    L.locked = true
-    L.t, L.message, L.checking = 0, "", false
-    wipe()
+    if state.is_locked then return end
+    if state.popup_controller and state.popup_controller.is_open() then
+        state.popup_controller.close()
+    end
+
+    state.is_locked = true
+    state.is_checking_password = false
+    state.error_message = ""
+    state.next_stack_raise_time = 0
+    wipe_password_buffer()
     widgets.show()
-    create_views()
-    for _, v in ipairs(L.views) do v.win:raise() end
-    try_grab()
+    create_lock_views()
+    for _, view in ipairs(state.views) do view.win:raise() end
+    attempt_input_grab()
     window.request_redraw()
 end
 
 function M.on_monitors_changed()
-    if not L.locked then return end
-    create_views()
-    for _, v in ipairs(L.views) do v.win:raise() end
-    try_grab()
+    if not state.is_locked then return end
+    create_lock_views()
+    for _, view in ipairs(state.views) do view.win:raise() end
+    attempt_input_grab()
 end
 
-function M.update(dt)
+function M.update_logind()
+    local current_time = window.get_time()
+    if state.sleep_inhibitor_release_time and current_time >= state.sleep_inhibitor_release_time then
+        if state.sleep_delay_inhibitor then
+            state.sleep_delay_inhibitor:release()
+            state.sleep_delay_inhibitor = nil
+        end
+        state.sleep_inhibitor_release_time = nil
+    end
+    if state.has_started_logind and is_logind_available then
+        logind_module.update()
+    end
+end
+
+function M.update(delta_time_in_seconds)
     pam.update()
-    M.logind_update()
-    if not L.locked then return end
-    L.t = L.t + dt
+    M.update_logind()
+    if not state.is_locked then return end
 
-    if L.t >= L.next_raise then
-        L.next_raise = L.t + 1
-        for _, v in ipairs(L.views) do v.win:raise() end
-        if not L.grabbed then try_grab() end
+    local current_time = window.get_time()
+    if current_time >= state.next_stack_raise_time then
+        state.next_stack_raise_time = current_time + STACK_RAISE_INTERVAL_IN_SECONDS
+        for _, view in ipairs(state.views) do view.win:raise() end
+        if not state.is_input_grabbed then attempt_input_grab() end
     end
 
-    local changed = false
-    for _, view in ipairs(L.views) do
-        local w = view.win
-        local text = w:get_text()
-        if text ~= "" and not L.checking then append(text); changed = true end
-        if w:is_key_pressed("backspace") or w:is_key_repeated("backspace") then backspace(); changed = true end
-        if w:is_key_pressed("u") and w:has_mod("ctrl") then wipe(); changed = true end
-        if w:is_key_pressed("escape") then wipe(); changed = true end
-        if w:is_key_pressed("return") or w:is_key_pressed("kp_enter") then submit() end
+    local did_password_change = false
+    for _, view in ipairs(state.views) do
+        local target_window = view.win
+        local typed_text = target_window:get_text()
+        if typed_text ~= "" and not state.is_checking_password then
+            append_utf8_bytes(typed_text)
+            did_password_change = true
+        end
+        if target_window:is_key_pressed("backspace") or target_window:is_key_repeated("backspace") then
+            remove_last_utf8_character()
+            did_password_change = true
+        end
+        if target_window:is_key_pressed("u") and target_window:has_mod("ctrl") then
+            wipe_password_buffer()
+            did_password_change = true
+        end
+        if target_window:is_key_pressed("escape") then
+            wipe_password_buffer()
+            did_password_change = true
+        end
+        if target_window:is_key_pressed("return") or target_window:is_key_pressed("kp_enter") then
+            submit_password()
+        end
     end
-    if changed then
-        L.message = ""
+
+    if did_password_change then
+        state.error_message = ""
         window.request_redraw()
     end
-    if L.message ~= "" and L.t >= L.message_until then
-        L.message = ""
-        window.request_redraw()
+    if state.error_message ~= "" then
+        if current_time >= state.error_message_expire_time then
+            state.error_message = ""
+            window.request_redraw()
+        else
+            window.wake_in(math.max(0.05, state.error_message_expire_time - current_time))
+        end
     end
-    if L.message ~= "" then window.wake_in(math.max(0.05, L.message_until - L.t)) end
 
-    widgets.update(L.views, dt)
+    widgets.update(state.views, delta_time_in_seconds)
 end
 
 -- ============================================================
--- Ways to lock it
+-- Startup and teardown
 -- ============================================================
 
-local logind, sleep_lock, sleep_lock_release_at
-function M.logind_update()
-    if sleep_lock_release_at and L.t >= sleep_lock_release_at then
-        if sleep_lock then sleep_lock:release(); sleep_lock = nil end
-        sleep_lock_release_at = nil
-    end
-    if logind then logind.update() end
-end
-
-local function start_logind()
-    local ok, mod = pcall(require, "logind")
-    if not ok then return end
-    local started = mod.start{
+local function start_logind_integration()
+    if state.has_started_logind or not is_logind_available then return end
+    local did_start = logind_module.start({
         on_lock = M.lock,
         on_sleep = function()
             M.lock()
-            -- the delay inhibitor held the suspend until we drew; let it go shortly after
-            sleep_lock_release_at = L.t + 0.5
-            window.wake_in(0.6)
+            state.sleep_inhibitor_release_time = window.get_time() + SLEEP_LOCK_RELEASE_DELAY_IN_SECONDS
+            window.wake_in(SLEEP_LOCK_RELEASE_DELAY_IN_SECONDS + 0.1)
         end,
         on_resume = function()
-            if not sleep_lock then sleep_lock = mod.inhibit_sleep("rikka-lock", "lock before suspend") end
+            if not state.sleep_delay_inhibitor then
+                state.sleep_delay_inhibitor = logind_module.inhibit_sleep("rikka-lock", "lock before suspend")
+            end
         end,
-    }
-    if not started then return end
-    logind = mod
-    sleep_lock = mod.inhibit_sleep("rikka-lock", "lock before suspend")
+    })
+    if not did_start then return end
+    state.has_started_logind = true
+    state.sleep_delay_inhibitor = logind_module.inhibit_sleep("rikka-lock", "lock before suspend")
 end
 
-function M.start(opts)
-    opts = opts or {}
-    popup = opts.popup
-    if popup then popup.blocked = M.is_locked end
+function M.start(options)
+    options = options or {}
+    state.popup_controller = options.popup_controller
+    if state.popup_controller then
+        state.popup_controller.should_block_open = M.is_locked
+    end
 
-    local ok_dbus, dbus = pcall(require, "dbus")
-    if ok_dbus then
-        local bus = dbus.connect("session")
-        if bus and bus:request_name("org.rikka.Lock") then
-            local path, iface = "/org/rikka/Lock", "org.rikka.Lock"
-            bus:on_method(path, iface, "Lock", function() M.lock() end)
-            bus:on_method(path, iface, "IsLocked", function() return "b", L.locked end)
-            M.bus = bus
+    if not state.dbus_connection and is_dbus_available then
+        local bus = dbus_module.connect("session")
+        if bus and bus:request_name(LOCK_DBUS_NAME) then
+            bus:on_method(LOCK_DBUS_PATH, LOCK_DBUS_INTERFACE, "Lock", function() M.lock() end)
+            bus:on_method(LOCK_DBUS_PATH, LOCK_DBUS_INTERFACE, "IsLocked", function() return "b", state.is_locked end)
+            state.dbus_connection = bus
         elseif bus then
             bus:close()
-            io.stderr:write("lock: org.rikka.Lock is already owned by another process\n")
+            io.stderr:write("lock: " .. LOCK_DBUS_NAME .. " is already owned by another process\n")
         end
     end
-    start_logind()
+    start_logind_integration()
+end
+
+function M.shutdown()
+    if state.sleep_delay_inhibitor then
+        state.sleep_delay_inhibitor:release()
+        state.sleep_delay_inhibitor = nil
+    end
+    if state.has_started_logind and is_logind_available then
+        logind_module.stop()
+        state.has_started_logind = false
+    end
+    if state.dbus_connection then
+        state.dbus_connection:close()
+        state.dbus_connection = nil
+    end
 end
 
 return M

@@ -1,99 +1,103 @@
--- The rikka wallpaper for animation-engine: the picture, a soft shadow behind its subject, and the
--- clock, date and battery sitting between the two, so the subject stands in front of the time.
--- The popup (popup.lua) and the lock screen (lock.lua) are their own files, opened over D-Bus (see their
--- headers); they share the scene (scene.lua) and the widgets (widgets.lua) and only exist on screen
--- while they are open.
---
---   animation-engine rikka-wall/init.lua
---
--- The wallpaper windows are `desktop` type and click-through, so every click, scroll and key goes to
--- whatever is below. One window per monitor, drawn in normalized (0..1) coordinates, so a resize
--- reflows by itself. The loop is idle: a frame only when the minute changes, the battery changes, a
--- window is exposed, the monitors change or the popup is open.
+-- Desktop wallpaper entrypoint for luget: subject shadow, clock/date/battery behind cutout,
+-- and idle-driven rendering. Popup and lock screen share scene.lua and widgets.lua in pixel space.
 
 local battery = require("battery")
 local idle_inhibit = require("idle_inhibit")
-local mpris = require("mpris")
-local scene = require("scene")
-local popup = require("popup")
 local lock = require("lock")
+local mpris = require("mpris")
+local popup = require("popup")
+local scene = require("scene")
 local widgets = require("widgets")
 
-state = state or { views = {} }
+local WALLPAPER_TARGET_FPS = 15
+local MINUTE_WAKE_SLACK_IN_SECONDS = 0.05
 
-local function create_views()
-    for _, v in ipairs(state.views) do v.win:destroy() end
+wallpaper_state = wallpaper_state or {
+    views = {},
+    last_displayed_minute = nil,
+}
+local state = wallpaper_state
+
+local function create_wallpaper_views()
+    for _, view in ipairs(state.views) do view.win:destroy() end
     state.views = {}
-    for _, m in ipairs(monitor.get_all()) do
-        local win = window.create({
-            x = m.x, y = m.y, w = m.w, h = m.h,
-            title = "wallpaper " .. (m.name or m.id),
-            ewmh_type = "desktop", sticky = true,
-            click_through = true,     -- no input at all: everything passes through
-            wm_input = false,         -- never takes keyboard focus
-            coords = "normalized",
-            fps = 15,
+    for _, monitor_info in ipairs(monitor.get_all()) do
+        local wallpaper_window = window.create({
+            x = monitor_info.x,
+            y = monitor_info.y,
+            w = monitor_info.w,
+            h = monitor_info.h,
+            title = "wallpaper " .. (monitor_info.name or monitor_info.id),
+            ewmh_type = "desktop",
+            sticky = true,
+            click_through = true,
+            wm_input = false,
+            coords = "pixels",
+            fps = WALLPAPER_TARGET_FPS,
             override_redirect = true,
             keep_below = true,
         })
-        if win then
-          state.views[#state.views + 1] = { win = win }
-          win:set_wm_class("wallpaper", "LuGetWP")
-          win:lower()
+        if wallpaper_window then
+            wallpaper_window:set_wm_class("wallpaper", "LuGetWP")
+            wallpaper_window:lower()
+            state.views[#state.views + 1] = { win = wallpaper_window }
         end
     end
 end
 
 function init()
     scene.load()
-    create_views()
-    battery.start{ on_change = function() window.request_redraw() end }
-    idle_inhibit.start{
+    create_wallpaper_views()
+    battery.start({ on_change = function() window.request_redraw() end })
+    idle_inhibit.start({
         on_change = function() window.request_redraw() end,
-        on_lock = lock.lock,    -- org.freedesktop.ScreenSaver.Lock, for an idle daemon
-    }
-    mpris.start{ on_change = function() if popup.is_open() or lock.is_locked() then window.request_redraw() end end }
+        on_lock = lock.lock,
+    })
+    mpris.start({
+        on_change = function()
+            if popup.is_open() or lock.is_locked() then window.request_redraw() end
+        end,
+    })
     widgets.init()
     popup.start()
-    lock.start{ popup = popup }
+    lock.start({ popup_controller = popup })
     widgets.on_workspace_changed(workspace.state())
     window.animate(false)
 end
 
 function on_monitors_changed()
-    create_views()
+    create_wallpaper_views()
     popup.on_monitors_changed()
     lock.on_monitors_changed()
     window.request_redraw()
 end
 
-function on_workspace_changed(s)
-    widgets.on_workspace_changed(s)
+function on_workspace_changed(workspace_snapshot)
+    widgets.on_workspace_changed(workspace_snapshot)
 end
 
-local last_minute
-function update(dt)
+function update(delta_time_in_seconds)
     battery.update()
     idle_inhibit.update()
     mpris.update()
-    popup.update(dt)
-    lock.update(dt)
-    local minute = os.date("%H:%M")
-    if minute ~= last_minute then
-        last_minute = minute
+    popup.update(delta_time_in_seconds)
+    lock.update(delta_time_in_seconds)
+
+    local current_minute = os.date("%H:%M")
+    if current_minute ~= state.last_displayed_minute then
+        state.last_displayed_minute = current_minute
         window.request_redraw()
     end
-    window.wake_in(60 - (os.time() % 60) + 0.05)
+    window.wake_in(60 - (os.time() % 60) + MINUTE_WAKE_SLACK_IN_SECONDS)
 end
 
-local function draw_view(view)
-    local w = view.win
-    local f = scene.frame(w)
-    if not f then return end
-    w:begin_drawing(1, 1, 1, 1)
-    scene.draw_back(f)
-    scene.draw_front(f)
-    w:end_drawing()
+local function draw_wallpaper_view(view)
+    local frame = scene.compute_frame(view.win)
+    if not frame then return end
+    view.win:begin_drawing(1, 1, 1, 1)
+    scene.draw_back_layer(frame)
+    scene.draw_front_layer(frame)
+    view.win:end_drawing()
 end
 
 function render()
@@ -102,6 +106,17 @@ function render()
     elseif popup.is_open() then
         popup.render()
     else
-        for _, v in ipairs(state.views) do draw_view(v) end
+        for _, view in ipairs(state.views) do
+            draw_wallpaper_view(view)
+        end
     end
+end
+
+function shutdown()
+    widgets.shutdown()
+    popup.shutdown()
+    lock.shutdown()
+    mpris.stop()
+    idle_inhibit.stop()
+    battery.stop()
 end
