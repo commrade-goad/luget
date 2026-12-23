@@ -4,6 +4,10 @@
 
 > **Platform:** X11 only.
 
+_Some screenshot:_
+![example rikka-wall config - Desktop + Overlay](./.github/on_desktop.png)
+![example rikka-wall config - Popup/overlay mode](./.github/overlay.png)
+
 ## Features
 
 - Create windows, inspect monitors, and handle keyboard and mouse input.
