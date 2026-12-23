@@ -135,7 +135,7 @@ local function password_box(f)
     if n == 0 then
         widgets.text(field, L.checking and "checking..." or "password", x + pad, y + 42 * s, faint)
     else
-        widgets.text(field, string.rep("\u{2022}", n), x + pad, y + 42 * s, ink)
+        widgets.text(field, string.rep("*", n), x + pad, y + 42 * s, ink)
     end
     widgets.rect(x + pad, y + 86 * s, w - 2 * pad, line, widgets.TRACK)
 
