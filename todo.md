@@ -53,11 +53,12 @@
 
 ### ;;WORK;; REST
 
+* [ ] pipewire builtin module
+* [ ] update the LUA_API.md file since there is couple of changes.
 * [x] Lua API docs (what function exist what they do what they accept what they out, etc)
-* IPC so we can tell the lua script from outside to do X action
-* Worker threads later, when something needs them.
-* decide if PAM will use fork or threading if threading is added.
-* systray.
-* [x] (Lua, `example/lib/xss.lua` + `idle_inhibit.lua` + `logind.lua`, via ffi) **`idler`:** `dlopen` `libXss.so.1` (`XScreenSaverAllocInfo` / `XScreenSaverQueryInfo` reading `info->idle` in ms) for simple polling, or use the `XSync` `IDLETIME` system counter (`XSyncQueryExtension` / `XSyncListSystemCounters`) inside `libXext.so.6` (already loaded for `XShape`) for alarm-driven wakeups; pair with `org.freedesktop.login1.Manager`'s `PrepareForSleep` signal over D-Bus so a locker triggers before suspend (`true`) and resets on resume (`false`).
-* Layout solver (`row` / `column` / `stack`), animation/spring helpers + `dt` clamp, string-ID widget state (`hot` / `active` / `focused`), reusable GLSL shader pack.
+* [ ] IPC so we can tell the lua script from outside to do X action
+* [ ] Worker threads later, when something needs them.
+* [ ] decide if PAM will use fork or threading if threading is added.
+* [ ] systray.
+* [ ] Layout solver (`row` / `column` / `stack`), animation/spring helpers + `dt` clamp, string-ID widget state (`hot` / `active` / `focused`), reusable GLSL shader pack.
 * [x] On-screen error banner (red strip over every window; small error window when the script fails before opening one).

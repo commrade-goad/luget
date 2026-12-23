@@ -99,8 +99,10 @@ job_finish :: (job: *Job) {
     job.ref = LUA_NOREF_JOB;
     // Stack: function, out, code, reason, err. lua_rawgeti pushed the function first.
     if Lua.lua_pcall(L, 4, 0, 0) != Lua.LUA_OK {
-        log_error("Lua error in proc.exec callback: %\n", Lua.to_string(L, -1));
+        err := copy_string(Lua.to_string(L, -1),, temp);
         Lua.lua_pop(L, 1);
+        log_error("Lua error in proc.exec callback: %\n", err);
+        error_set("proc.exec callback", err);
     }
 }
 

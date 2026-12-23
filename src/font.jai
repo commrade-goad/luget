@@ -179,6 +179,26 @@ fonts_poll :: () -> bool {
     return changed;
 }
 
+fonts_collect_fds :: (fds: *[..] pollfd) {
+    for g_fallback_jobs {
+        if !it.started continue;
+        if !it.process.output.eof array_add(fds, .{fd = it.process.output.handle, events = POLLIN});
+        if !it.process.error.eof  array_add(fds, .{fd = it.process.error.handle,  events = POLLIN});
+    }
+}
+
+// When the loop must wake for a lookup that gets no event: its deadline, or at once if it failed to start.
+// -1 if none is running.
+fonts_next_wake :: () -> float64 {
+    wake: float64 = -1;
+    now := seconds_since_init();
+    for g_fallback_jobs {
+        w := ifx it.started then it.deadline else now;
+        if wake < 0 || w < wake wake = w;
+    }
+    return wake;
+}
+
 fonts_shutdown :: () {
     for g_fallback_jobs {
         if it.started { kill_process(*it.process); deinit(*it.process); }

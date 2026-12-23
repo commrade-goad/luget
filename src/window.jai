@@ -52,6 +52,9 @@ CWindow :: struct {
     occluding_rects  : [..] Rect;
     stacking_dirty   : bool;
 
+    keep_below       : bool;   // put itself back at the bottom when something raises it (desktop windows)
+    toplevel         : Window; // this window, or the frame a window manager reparented it into
+
     drawing          : bool;
     dirty            : bool;   // needs a frame: an Expose, input, a resize. Cleared when it is drawn.
 };
@@ -622,18 +625,95 @@ set_window_desktop :: (win: *CWindow, desktop: u32) -> bool {
     return true;
 }
 
+// The window that actually sits in the root's stacking order: the window itself, or the frame a
+// window manager put it into. XRaiseWindow / XLowerWindow on a framed window only move it inside
+// its frame, so they have to be applied to this one.
+toplevel_of :: (win: *CWindow) -> Window {
+    xid := win.window;
+    while true {
+        root, parent: Window;
+        children: *Window;
+        count: u32;
+        if XQueryTree(win.display, xid, *root, *parent, *children, *count) == 0 break;
+        if children XFree(children);
+        if parent == 0 || parent == root break;
+        xid = parent;
+    }
+    return xid;
+}
+
 raise_window :: (win: *CWindow) {
     if !win.display || !win.window return;
-    XRaiseWindow(win.display, win.window);
+    win.toplevel = toplevel_of(win);
+    XRaiseWindow(win.display, win.toplevel);
     win.stacking_dirty = true;
     XFlush(win.display);
 }
 
 lower_window :: (win: *CWindow) {
     if !win.display || !win.window return;
-    XLowerWindow(win.display, win.window);
+    win.toplevel = toplevel_of(win);
+    XLowerWindow(win.display, win.toplevel);
     win.stacking_dirty = true;
     XFlush(win.display);
+}
+
+// ---- keep_below -------------------------------------------------------------------------------
+// A wallpaper must stay under everything, but a window manager that restarts (awesome.restart(),
+// a reload) restacks the windows it finds, and anything may raise one. The window is told about
+// every restack of a top-level window (StructureNotify on itself, SubstructureNotify on the root,
+// both already selected), and puts itself back when the order is no longer right:
+//   - it was moved and now has a window below it that is not one of ours, or
+//   - another window became the lowest one.
+RELOWER_MAX_PER_SECOND :: 20;
+g_relower_window_start: float64;
+g_relower_count:        s32;
+g_relower_warned:       bool;
+
+is_keep_below_xid :: (windows: [] *CWindow, xid: Window) -> bool {
+    for win: windows {
+        if win && win.keep_below && (win.window == xid || win.toplevel == xid) return true;
+    }
+    return false;
+}
+
+relower_keep_below_windows :: (windows: [] *CWindow) {
+    // A window manager that keeps raising us back must not turn this into a busy loop.
+    now := seconds_since_init();
+    if now - g_relower_window_start >= 1.0 {
+        g_relower_window_start = now;
+        g_relower_count = 0;
+    }
+    if g_relower_count >= RELOWER_MAX_PER_SECOND {
+        if !g_relower_warned {
+            g_relower_warned = true;
+            log_error("keep_below: something keeps restacking a wallpaper window; not fighting it\n");
+        }
+        return;
+    }
+    g_relower_count += 1;
+
+    for win: windows {
+        if win && win.keep_below lower_window(win);
+    }
+}
+
+// `child` was restacked and now sits directly above `above` (None: it is the lowest window).
+keep_below_restacked :: (windows: [] *CWindow, child: Window, above: Window) {
+    ours := is_keep_below_xid(windows, child);
+    if ours {
+        if above == None return;                         // already the lowest
+        if is_keep_below_xid(windows, above) return;     // only other wallpaper windows below it
+    } else {
+        if above != None return;                         // someone else, but not at the bottom
+        if !is_keep_below_xid(windows, child) {
+            // a window that is not ours is now the lowest: nothing to do unless we have windows
+            any := false;
+            for win: windows if win && win.keep_below { any = true; break; }
+            if !any return;
+        }
+    }
+    relower_keep_below_windows(windows);
 }
 
 focus_window :: (win: *CWindow) {
@@ -825,6 +905,17 @@ clear_frame_input_edges :: () {
     }
 }
 
+window_has_input_edges :: () -> bool {
+    for win: g_windows {
+        if !win continue;
+        for win.mouse_pressed  if it return true;
+        for win.mouse_released if it return true;
+        if win.wheel_delta != 0 || win.keys_pressed.count || win.keys_released.count
+            || win.keys_repeat.count || win.text_input.count return true;
+    }
+    return false;
+}
+
 poll_events :: (windows: [] *CWindow) {
     if windows.count == 0 || !x_global_display return;
     display := x_global_display;
@@ -864,6 +955,7 @@ poll_events :: (windows: [] *CWindow) {
 
         if event.type == {
             case ConfigureNotify;
+            keep_below_restacked(windows, event.xconfigure.window, event.xconfigure.above);
             win := find_window_by_xid(windows, event.xconfigure.window);
             if win {
                 if event.xconfigure.width != win.width || event.xconfigure.height != win.height {
@@ -895,7 +987,22 @@ poll_events :: (windows: [] *CWindow) {
             if win win.hovered = false;
             mark_all_stacking_dirty(windows);
 
-            case CirculateNotify; #through;
+            case ReparentNotify;
+            // A window manager put the window into a frame (or took it out again).
+            win := find_window_by_xid(windows, event.xreparent.window);
+            if win {
+                win.toplevel = ifx event.xreparent.parent == win.root then win.window else event.xreparent.parent;
+                // The frame is new, and new windows start on top: the lower() a script did right after
+                // creating the window went to the window itself, before it was framed.
+                if win.keep_below relower_keep_below_windows(windows);
+            }
+            mark_all_stacking_dirty(windows);
+
+            case CirculateNotify;
+            // Circulate has no sibling: on top means "above something", on the bottom "above nothing".
+            keep_below_restacked(windows, event.xcirculate.window, ifx event.xcirculate.place == PlaceOnTop then cast(Window) 1 else cast(Window) None);
+            mark_all_stacking_dirty(windows);
+
             case CreateNotify; #through;
             case DestroyNotify;
             mark_all_stacking_dirty(windows);
@@ -1936,6 +2043,7 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
     }
 
     // Workspace and WM state, written before the window is mapped so the WM honours it from the start.
+    //   keep_below = true     put itself back at the bottom whenever something raises it (default for desktop)
     //   desktop = "all" | n   the workspace (0-based); "all" is _NET_WM_DESKTOP = 0xFFFFFFFF
     //   sticky  = true        on every workspace (desktop = "all" plus the sticky state)
     //   state   = { "sticky", "below", "skip_taskbar", "skip_pager", "above", ... }  (replaces the defaults)
@@ -1992,6 +2100,11 @@ create_window_in_rect :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, x, y
             }
             Lua.lua_pop(L, 1);
         }
+
+        // keep_below: stay at the bottom of the stacking order. Default for `desktop` windows.
+        win.keep_below = (type_flags & .DESKTOP) != 0;
+        if has_opts win.keep_below = opt_table_bool(L, opts_idx, "keep_below", win.keep_below);
+        win.toplevel = win.window;
 
         if want_desktop == -1 set_window_desktop(win, 0xFFFFFFFF);
         else if want_desktop >= 0 set_window_desktop(win, cast(u32) want_desktop);
@@ -2421,6 +2534,18 @@ lua_win_get_desktop :: (L: *Lua.lua_State) -> s32 #c_call {
 // win:raise() / win:lower() / win:focus()
 lua_win_raise :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); if win raise_window(win); } return 0; }
 lua_win_lower :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); if win lower_window(win); } return 0; }
+
+// win:set_keep_below(on): stay at the bottom, putting itself back whenever something raises it.
+lua_win_set_keep_below :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        win, _ := lua_get_window_arg(L, 1);
+        if win {
+            win.keep_below = Lua.lua_toboolean(L, 2) != 0;
+            if win.keep_below lower_window(win);
+        }
+    }
+    return 0;
+}
 lua_win_focus :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); if win focus_window(win); } return 0; }
 
 // win:set_click_through(bool)
@@ -2892,6 +3017,7 @@ register_window_metatable :: (L: *Lua.lua_State) {
         .{ "get_desktop",         lua_win_get_desktop },
         .{ "raise",               lua_win_raise },
         .{ "lower",               lua_win_lower },
+        .{ "set_keep_below",      lua_win_set_keep_below },
         .{ "focus",               lua_win_focus },
         .{ "begin_drawing",       lua_win_begin_drawing },
         .{ "clear",               lua_win_clear },

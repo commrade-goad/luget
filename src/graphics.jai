@@ -48,6 +48,13 @@ lua_draw_rect_outline :: (L: *Lua.lua_State) -> s32 #c_call {
         t := cast(float) Lua.luaL_checknumber(L, 5);
         c := lua_draw_color(L, 6);
 
+        nw, nh, normalized := draw_normalized_size();
+        if normalized {
+            x *= nw; y *= nh;
+            w *= nw; h *= nh;
+            t *= min(nw, nh);
+        }
+
         t = min(max(t, 0), min(w, h) * 0.5);
         if t > 0 {
             Simp.set_shader_for_color(true);
@@ -68,6 +75,13 @@ lua_draw_circle_outline :: (L: *Lua.lua_State) -> s32 #c_call {
         radius := cast(float) Lua.luaL_checknumber(L, 3);
         t      := cast(float) Lua.luaL_checknumber(L, 4);
         c      := lua_draw_color(L, 5);
+
+        nw, nh, normalized := draw_normalized_size();
+        if normalized {
+            cx *= nw; cy *= nh;
+            radius *= min(nw, nh);
+            t      *= min(nw, nh);
+        }
 
         auto := clamp(cast(s32) (radius * 1.5), 16, 128);
         segments := cast(s32) Lua.luaL_optinteger(L, 9, auto);
@@ -451,13 +465,6 @@ g_warned_unfinished: bool;
 buffer_get :: (handle: s64) -> *Buffer {
     if handle < 1 || handle > g_buffers.count return null;
     return g_buffers[handle - 1];
-}
-
-buffer_set_linear :: (texture: *Simp.Texture) {
-    GL.glBindTexture(GL.GL_TEXTURE_2D, texture.gl_handle);
-    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, cast(s32) GL.GL_LINEAR);
-    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, cast(s32) GL.GL_LINEAR);
-    GL.glBindTexture(GL.GL_TEXTURE_2D, 0);
 }
 
 buffer_target_apply :: (handle: s64) {

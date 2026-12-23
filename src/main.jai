@@ -112,6 +112,10 @@ main :: () {
             updated = true;
         }
 
+        // An update() that asked for a frame after a click or key press gets it now, even before next_frame:
+        // render() has to see the edge flags that update() saw, and they are cleared after this iteration.
+        if updated && !frame_due && g_redraw && window_has_input_edges() frame_due = true;
+
         if frame_due && window_any_open() {
             g_redraw = false;
             for live_windows it.dirty = false;
@@ -152,5 +156,5 @@ Lua :: #import "luajit";
 #load "loop.jai";
 #load "jobs.jai";
 #load "errors.jai";
-#load "embedded_libs.jai";
+#load "stdlib.jai";
 #load "script.jai";

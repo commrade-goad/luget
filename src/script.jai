@@ -168,7 +168,10 @@ resolve_path :: (path: string) -> string {
 // Lets `require("x")` find x.lua next to the script, and in its lib/ directory.
 set_package_path :: (L: *Lua.lua_State) {
     if !g_script_dir.count return;
-    code := tprint("package.path = '%1/?.lua;%1/?/init.lua;%1/lib/?.lua;' .. package.path", g_script_dir);
+    // The directory goes in as a value, not as source text: it may hold quotes or backslashes.
+    Lua.lua_pushlstring(L, g_script_dir.data, cast(u64) g_script_dir.count);
+    Lua.lua_setglobal(L, "__script_dir");
+    code := "local d = __script_dir; __script_dir = nil; package.path = d .. '/?.lua;' .. d .. '/?/init.lua;' .. d .. '/lib/?.lua;' .. package.path";
     ok, err := Lua.do_string(L, code, "@package_path");
     if !ok log_error("package.path: %\n", err);
 }

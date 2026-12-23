@@ -248,6 +248,7 @@ Recognized `opts` fields:
 | `msaa` | number | `0` | MSAA sample count. |
 | `fps` | number | unchanged (initial 60) | Sets the **global** target FPS (shared by all windows). |
 | `override_redirect` | boolean | `false` | Bypass the window manager. |
+| `keep_below` | boolean | `true` for `desktop` windows, else `false` | Stay at the bottom of the stacking order: the window puts itself back whenever something raises it or another window ends up below it (a window manager restart or reload, a bar being restacked). Rate-limited to 20 times per second so a window manager that keeps fighting it cannot make it spin. |
 | `ewmh_type` | string or array of strings | none | One or more EWMH window types; see [EWMH window types](#ewmh-window-types). Unknown entries log and are ignored. |
 | `wm_class` | `{ res_name, res_class }` (array indices `1`, `2`) | none | Both must be non-empty strings to set `WM_CLASS`. |
 | `strut` | table | none | `{ edge = "top"\|"bottom"\|"left"\|"right", thickness = N, start = ?, stop = ? }`. Applied only with a valid edge and `thickness > 0`. Negative/omitted `start`/`stop` mean the monitor span in the window's monitor. |
@@ -589,7 +590,12 @@ Raises the window with `XRaiseWindow` and marks stacking data dirty. No return.
 
 #### `win:lower()`
 
-Lowers the window with `XLowerWindow` and marks stacking data dirty. No return.
+Lowers the window with `XLowerWindow` and marks stacking data dirty. No return. `raise()` and `lower()`
+act on the top-level window, so they also work when a window manager has put the window in a frame.
+
+#### `win:set_keep_below(on)`
+
+Turns the `keep_below` option on or off (see `window.create`). Turning it on lowers the window now.
 
 #### `win:focus()`
 

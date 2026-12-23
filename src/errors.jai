@@ -66,6 +66,8 @@ error_finish_frame :: () {
             for g_windows if it == win { g_active_window_id = it_index + 1; break; }
             begin_drawing(win);
             Simp.clear_render_target(0.08, 0.08, 0.1, 1);
+        } else {
+            Simp.set_render_target(win.window, .LEFT_HANDED);
         }
         end_drawing(win);
     }
