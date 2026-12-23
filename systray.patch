@@ -1,0 +1,340 @@
+diff --git a/LUA_API.md b/LUA_API.md
+index 82d0f02..85295b3 100644
+--- a/LUA_API.md
++++ b/LUA_API.md
+@@ -1897,3 +1897,22 @@ never stall a frame; `pam.available` reports whether the library was found.
+   handle has `cancel()`.
+ - `pam.check(user, password, opts?) -> ok, message`: blocking variant.
+ - `pam.update()`: polls running checks; call from `update(dt)`.
++
++### `require("systray")`
++
++A StatusNotifierItem host (needs `dbus`; no XEmbed). It owns
++`org.kde.StatusNotifierWatcher` when nothing else does and registers as a host
++with the existing one otherwise.
++
++- `systray.start({ on_change = fn }) -> true | false, err`: `on_change()` runs when an item appears,
++  disappears or changes.
++- `systray.items() -> list`: items in registration order. Fields: `key`, `id`, `title`,
++  `status` (`"Active"`, `"Passive"`, `"NeedsAttention"`), `icon` (image handle or `nil`; from
++  `IconPixmap`, else a PNG found through `IconName`), `has_menu`, `is_menu` (left click should open the
++  menu).
++- `item:activate(x, y)`, `item:secondary(x, y)`, `item:context_menu(x, y)`, `item:scroll(delta, orientation?)`:
++  one-way calls to the item.
++- `item:menu() -> entry | nil, err`: the `com.canonical.dbusmenu` tree as
++  `{ id, label, enabled, separator, toggle, checked, submenu, children }` (mnemonic underscores removed,
++  hidden entries dropped). `item:menu_event(id)` sends the click.
++- `systray.stop()`.
+diff --git a/src/battery/systray.lua b/src/battery/systray.lua
+new file mode 100644
+index 0000000..f5244e4
+--- /dev/null
++++ b/src/battery/systray.lua
+@@ -0,0 +1,296 @@
++-- systray.lua: a StatusNotifierItem host (the tray protocol Electron, Qt, GTK and Steam apps use today).
++-- Needs dbus.lua. Not the old XEmbed tray.
++--
++--   local systray = require("systray")
++--   systray.start{ on_change = function() window.request_redraw() end }
++--   for _, item in ipairs(systray.items()) do
++--       item.title, item.status, item.icon          -- icon: an image handle, or nil
++--       item:activate(x, y)   item:secondary(x, y)   item:context_menu(x, y)   item:scroll(1)
++--       local menu = item:menu()                    -- the dbusmenu tree, or nil, err
++--       item:menu_event(entry.id)
++--   end
++--
++-- It owns org.kde.StatusNotifierWatcher when nothing else does, and registers as a host with the
++-- existing watcher (a panel, KDE) when something does. Items are shown from their IconPixmap, or from a
++-- PNG found through IconName; svg-only icons give `icon = nil`.
++--
++-- menu entries: { id, label, enabled, separator, toggle = "checkmark"|"radio"|nil, checked, submenu, children }
++-- Items with `is_menu` expect a left click to open the menu instead of calling activate().
++local dbus = require("dbus")
++local sysfs = require("sysfs")
++local ffi = require("ffi")
++ffi.cdef("int getpid(void);")
++
++local WATCHER, WATCHER_PATH = "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher"
++local ITEM_IFACE, MENU_IFACE = "org.kde.StatusNotifierItem", "com.canonical.dbusmenu"
++local PROPERTIES = "org.freedesktop.DBus.Properties"
++local ICON_SIZE = 32
++local TIMEOUT = 500
++
++local M = {}
++local Item = {}
++Item.__index = Item
++
++local bus, options
++local items, by_key = {}, {}
++
++local function changed()
++    if options and options.on_change then options.on_change() end
++end
++
++local function split_service(service, sender)
++    if service:sub(1, 1) == "/" then return sender, service end
++    local dest, path = service:match("^([^/]+)(/.*)$")
++    if dest then return dest, path end
++    return service, "/StatusNotifierItem"
++end
++
++-- Icons ------------------------------------------------------------------------------------------
++
++local function pixmap_image(pixmaps)
++    local best, best_score
++    for _, p in ipairs(pixmaps or {}) do
++        local w, h, data = p[1], p[2], p[3]
++        if w and h and w > 0 and h > 0 and data and #data == w * h * 4 then
++            local score = h >= ICON_SIZE and h - ICON_SIZE or 1000 + ICON_SIZE - h
++            if not best_score or score < best_score then best, best_score = p, score end
++        end
++    end
++    if not best then return nil end
++
++    local w, h, data = best[1], best[2], best[3]
++    local rgba = ffi.new("uint8_t[?]", w * h * 4)
++    for i = 0, w * h - 1 do
++        local o = i * 4
++        rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3] = data[o + 2], data[o + 3], data[o + 4], data[o + 1]
++    end
++    return image.from_rgba(w, h, ffi.string(rgba, w * h * 4))
++end
++
++local SIZES = { "32x32", "48x48", "24x24", "64x64", "22x22", "16x16", "128x128", "256x256" }
++local CONTEXTS = { "apps", "status", "panel", "devices", "actions", "categories", "mimetypes" }
++local themes
++
++local function icon_themes()
++    if themes then return themes end
++    themes = { "hicolor", "Adwaita" }
++    local f = io.open((os.getenv("HOME") or "") .. "/.config/gtk-3.0/settings.ini")
++    if f then
++        local name = f:read("*a"):match("gtk%-icon%-theme%-name%s*=%s*([^\r\n]+)")
++        f:close()
++        if name then table.insert(themes, 1, name) end
++    end
++    return themes
++end
++
++local icon_cache = {}
++
++local function find_icon(name, theme_path)
++    if name:sub(1, 1) == "/" then return sysfs.exists(name) and name or nil end
++    local cache_key = name .. "|" .. (theme_path or "")
++    if icon_cache[cache_key] ~= nil then return icon_cache[cache_key] or nil end
++
++    local roots = { (os.getenv("HOME") or "") .. "/.local/share/icons", "/usr/share/icons" }
++    if theme_path and theme_path ~= "" then table.insert(roots, 1, theme_path) end
++    local found
++    local function try(path)
++        if not found and sysfs.exists(path) then found = path end
++    end
++
++    try((theme_path or "") .. "/" .. name .. ".png")
++    for _, root in ipairs(roots) do
++        for _, theme in ipairs(icon_themes()) do
++            for _, size in ipairs(SIZES) do
++                for _, context in ipairs(CONTEXTS) do
++                    try(string.format("%s/%s/%s/%s/%s.png", root, theme, size, context, name))
++                    if found then break end
++                end
++                if found then break end
++            end
++            if found then break end
++        end
++        if found then break end
++    end
++    try("/usr/share/pixmaps/" .. name .. ".png")
++    icon_cache[cache_key] = found or false
++    return found
++end
++
++-- Items ------------------------------------------------------------------------------------------
++
++function Item:refresh()
++    local ok, p = bus:get_all(self.dest, self.path, ITEM_IFACE, TIMEOUT)
++    if not ok or type(p) ~= "table" then return false end
++
++    self.id = p.Id or ""
++    self.title = (p.Title and p.Title ~= "") and p.Title or self.id
++    self.status = p.Status or "Active"
++    self.is_menu = p.ItemIsMenu == true
++    self.menu_path = p.Menu
++    self.has_menu = type(p.Menu) == "string" and p.Menu ~= "" and p.Menu ~= "/NO_DBUSMENU"
++
++    if self.icon_owned then image.destroy(self.icon_owned); self.icon_owned = nil end
++    self.icon = pixmap_image(p.IconPixmap)
++    self.icon_owned = self.icon
++    if not self.icon and p.IconName and p.IconName ~= "" then
++        local path = find_icon(p.IconName, p.IconThemePath)
++        if path then self.icon = image.load(path); self.icon_owned = self.icon end
++    end
++    return true
++end
++
++function Item:send(method, sig, args)
++    bus:send(self.dest, self.path, ITEM_IFACE, method, sig, args)
++end
++
++function Item:activate(x, y) self:send("Activate", "ii", { x or 0, y or 0 }) end
++function Item:secondary(x, y) self:send("SecondaryActivate", "ii", { x or 0, y or 0 }) end
++function Item:context_menu(x, y) self:send("ContextMenu", "ii", { x or 0, y or 0 }) end
++function Item:scroll(delta, orientation) self:send("Scroll", "is", { delta, orientation or "vertical" }) end
++
++local function entry(node)
++    local props = node[2] or {}
++    local label = (props.label or ""):gsub("__", "\1"):gsub("_", ""):gsub("\1", "_")
++    local e = {
++        id = node[1],
++        label = label,
++        enabled = props.enabled ~= false,
++        visible = props.visible ~= false,
++        separator = props.type == "separator",
++        toggle = (props["toggle-type"] ~= "" and props["toggle-type"]) or nil,
++        checked = props["toggle-state"] == 1,
++        children = {},
++    }
++    for _, child in ipairs(node[3] or {}) do
++        local c = entry(child)
++        if c.visible then e.children[#e.children + 1] = c end
++    end
++    e.submenu = #e.children > 0 or props["children-display"] == "submenu"
++    return e
++end
++
++function Item:menu()
++    if not self.has_menu then return nil, "no menu" end
++    bus:call(self.dest, self.menu_path, MENU_IFACE, "AboutToShow", "i", { 0 }, TIMEOUT)
++    local ok, r = bus:call(self.dest, self.menu_path, MENU_IFACE, "GetLayout", "iias", { 0, -1, {} }, TIMEOUT)
++    if not ok then return nil, r end
++    return entry(r[2])
++end
++
++function Item:menu_event(id)
++    bus:send(self.dest, self.menu_path, MENU_IFACE, "Event", "isvu", { id, "clicked", { "i", 0 }, os.time() })
++end
++
++local function add_item(service, sender)
++    local dest, path = split_service(service, sender)
++    if not dest then return end
++    local key = dest .. path
++    if by_key[key] then return end
++
++    local item = setmetatable({ key = key, dest = dest, path = path, service = service }, Item)
++    local ok, owner = bus:call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
++        "GetNameOwner", "s", { dest }, TIMEOUT)
++    item.owner = ok and owner[1] or dest
++    if not item:refresh() then return end
++
++    items[#items + 1] = item
++    by_key[key] = item
++    changed()
++    return item
++end
++
++local function remove_item(item)
++    if item.icon_owned then image.destroy(item.icon_owned) end
++    by_key[item.key] = nil
++    for i, v in ipairs(items) do
++        if v == item then table.remove(items, i) break end
++    end
++    changed()
++end
++
++local function watcher_keys()
++    local list = {}
++    for _, item in ipairs(items) do list[#list + 1] = item.service end
++    return list
++end
++
++-- Watcher ----------------------------------------------------------------------------------------
++
++local function serve_watcher()
++    bus:on_method(WATCHER_PATH, WATCHER, "RegisterStatusNotifierItem", function(args, info)
++        if add_item(args[1], info.sender) then
++            bus:emit(WATCHER_PATH, WATCHER, "StatusNotifierItemRegistered", "s", args[1])
++        end
++    end)
++    bus:on_method(WATCHER_PATH, WATCHER, "RegisterStatusNotifierHost", function() end)
++
++    local function properties()
++        return {
++            RegisteredStatusNotifierItems = { "as", watcher_keys() },
++            IsStatusNotifierHostRegistered = { "b", true },
++            ProtocolVersion = { "i", 0 },
++        }
++    end
++    bus:on_method(WATCHER_PATH, PROPERTIES, "Get", function(args)
++        return "v", properties()[args[2]] or { "s", "" }
++    end)
++    bus:on_method(WATCHER_PATH, PROPERTIES, "GetAll", function() return "a{sv}", properties() end)
++end
++
++local function join_watcher()
++    bus:call(WATCHER, WATCHER_PATH, WATCHER, "RegisterStatusNotifierHost", "s", { options.host_name }, TIMEOUT)
++    local ok, registered = bus:get(WATCHER, WATCHER_PATH, WATCHER, "RegisteredStatusNotifierItems", TIMEOUT)
++    if ok then
++        for _, service in ipairs(registered) do add_item(service) end
++    end
++    bus:subscribe({ interface = WATCHER, member = "StatusNotifierItemRegistered" }, function(msg)
++        add_item(msg.args[1])
++    end)
++    bus:subscribe({ interface = WATCHER, member = "StatusNotifierItemUnregistered" }, function(msg)
++        local dest, path = split_service(msg.args[1])
++        local item = by_key[dest .. path]
++        if item then remove_item(item) end
++    end)
++end
++
++function M.start(o)
++    if bus then return true end
++    local b, err = dbus.connect("session")
++    if not b then return false, err end
++    bus = b
++    options = o or {}
++    options.host_name = "org.kde.StatusNotifierHost-" .. ffi.C.getpid()
++    bus:request_name(options.host_name)
++
++    bus:subscribe({ interface = "org.freedesktop.DBus", member = "NameOwnerChanged" }, function(msg)
++        local name, new_owner = msg.args[1], msg.args[3]
++        if new_owner ~= "" then return end
++        for i = #items, 1, -1 do
++            if items[i].owner == name or items[i].dest == name then remove_item(items[i]) end
++        end
++    end)
++    bus:subscribe({ interface = ITEM_IFACE }, function(msg)
++        for _, item in ipairs(items) do
++            if item.owner == msg.sender and item.path == msg.path then
++                if item:refresh() then changed() end
++            end
++        end
++    end)
++
++    if bus:request_name(WATCHER) then
++        serve_watcher()
++        bus:emit(WATCHER_PATH, WATCHER, "StatusNotifierHostRegistered", "")
++    else
++        join_watcher()
++    end
++    return true
++end
++
++function M.items() return items end
++
++function M.stop()
++    for i = #items, 1, -1 do remove_item(items[i]) end
++    if bus then bus:close(); bus = nil end
++end
++
++return M
+diff --git a/todo.md b/todo.md
+index 84013b8..f053acf 100644
+--- a/todo.md
++++ b/todo.md
+@@ -58,5 +58,5 @@
+ * [ ] IPC so we can tell the lua script from outside to do X action (maybe we dont need it... we have dbus messaging after all)
+ * [ ] Worker threads later, when something needs them.
+ * [ ] decide if PAM will use fork or threading if threading is added.
+-* [ ] systray.
++* [x] systray (`src/battery/systray.lua`; shown in the rikka popup).
+ * [ ] animation/spring helpers + `dt` clamp, string-ID widget state (`hot` / `active` / `focused`), reusable GLSL shader pack.

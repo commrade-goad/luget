@@ -38,7 +38,7 @@ local function create_views()
         })
         if win then
           state.views[#state.views + 1] = { win = win }
-          win:set_wm_class("luget_wp", "LuGetWP")
+          win:set_wm_class("wallpaper", "LuGetWP")
           win:lower()
         end
     end
