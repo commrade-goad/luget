@@ -98,6 +98,8 @@ Run it:
 
 Press **Escape** to close the window. See [`example/`](example/) for more scripts, including input handling, shaders, hot reload, and system integrations.
 
+If you want to see the example of full implementation like a desktop shell (lock screen, start menu, wallpaper) you can see [`example/rikka-wall`](example/rikka-wall/).
+
 ## Lua API
 
 [`LUA_API.md`](LUA_API.md) is the complete reference for callbacks, windows, drawing, input, graphics resources, and built-in modules.
