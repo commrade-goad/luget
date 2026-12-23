@@ -730,6 +730,31 @@ focus_window :: (win: *CWindow) {
     XFlush(win.display);
 }
 
+grab_window_input :: (win: *CWindow) -> bool {
+    if !win.display || !win.window return false;
+    attr: XWindowAttributes;
+    if XGetWindowAttributes(win.display, win.window, *attr) == 0 || attr.map_state != IsViewable return false;
+
+    keyboard := XGrabKeyboard(win.display, win.window, 1, GrabModeAsync, GrabModeAsync, CurrentTime);
+    if keyboard != GrabSuccess return false;
+    mask := cast(u32) (ButtonPressMask | ButtonReleaseMask | PointerMotionMask);
+    pointer := XGrabPointer(win.display, win.window, 1, mask, GrabModeAsync, GrabModeAsync, 0, 0, CurrentTime);
+    if pointer != GrabSuccess {
+        XUngrabKeyboard(win.display, CurrentTime);
+        XFlush(win.display);
+        return false;
+    }
+    XFlush(win.display);
+    return true;
+}
+
+ungrab_window_input :: (win: *CWindow) {
+    if !win.display return;
+    XUngrabPointer(win.display, CurrentTime);
+    XUngrabKeyboard(win.display, CurrentTime);
+    XFlush(win.display);
+}
+
 // Current modifier/button mask for the window. XQueryPointer gives the live server state
 // (including modifier keys held before the window was focused); keys_down covers synthetic
 // events and is merged in.
@@ -2548,6 +2573,15 @@ lua_win_set_keep_below :: (L: *Lua.lua_State) -> s32 #c_call {
 }
 lua_win_focus :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); if win focus_window(win); } return 0; }
 
+lua_win_grab_input :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        win, _ := lua_get_window_arg(L, 1);
+        Lua.push_bool(L, win != null && grab_window_input(win));
+    }
+    return 1;
+}
+lua_win_ungrab_input :: (L: *Lua.lua_State) -> s32 #c_call { push_context { win, _ := lua_get_window_arg(L, 1); if win ungrab_window_input(win); } return 0; }
+
 // win:set_click_through(bool)
 lua_win_set_click_through :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
@@ -3019,6 +3053,8 @@ register_window_metatable :: (L: *Lua.lua_State) {
         .{ "lower",               lua_win_lower },
         .{ "set_keep_below",      lua_win_set_keep_below },
         .{ "focus",               lua_win_focus },
+        .{ "grab_input",          lua_win_grab_input },
+        .{ "ungrab_input",        lua_win_ungrab_input },
         .{ "begin_drawing",       lua_win_begin_drawing },
         .{ "clear",               lua_win_clear },
         .{ "end_drawing",         lua_win_end_drawing },

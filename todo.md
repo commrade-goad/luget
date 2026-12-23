@@ -53,12 +53,9 @@
 
 ### ;;WORK;; REST
 
-* [ ] pipewire builtin module
+* [x] pipewire builtin module
 * [ ] update the LUA_API.md file since there is couple of changes.
-* [x] Lua API docs (what function exist what they do what they accept what they out, etc)
-* [ ] IPC so we can tell the lua script from outside to do X action
 * [ ] Worker threads later, when something needs them.
 * [ ] decide if PAM will use fork or threading if threading is added.
 * [ ] systray.
-* [ ] Layout solver (`row` / `column` / `stack`), animation/spring helpers + `dt` clamp, string-ID widget state (`hot` / `active` / `focused`), reusable GLSL shader pack.
-* [x] On-screen error banner (red strip over every window; small error window when the script fails before opening one).
+* [ ] animation/spring helpers + `dt` clamp, string-ID widget state (`hot` / `active` / `focused`), reusable GLSL shader pack.

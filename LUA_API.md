@@ -597,6 +597,12 @@ act on the top-level window, so they also work when a window manager has put the
 
 Turns the `keep_below` option on or off (see `window.create`). Turning it on lowers the window now.
 
+#### `win:grab_input() -> boolean` / `win:ungrab_input()`
+
+Grabs the keyboard and the pointer for this window, so no other client sees keys or clicks until
+`ungrab_input`. Returns `false` if the window is not viewable yet or another client holds a grab (a WM
+menu, say): try again on the next `update`.
+
 #### `win:focus()`
 
 Requests keyboard focus via `XSetInputFocus`. No return. If the window is not
@@ -1831,7 +1837,9 @@ connection; `xss.available()` reports whether it works.
 Serves `org.freedesktop.ScreenSaver` on the session bus and suspends X
 screensaver/DPMS while inhibitors are held. Built on `dbus` and `xss`.
 
-- `idle_inhibit.start({ poll = 0.25, keepalive = 30, on_change = fn }) -> boolean | false, err`:
+- `idle_inhibit.start({ poll = 0.25, keepalive = 30, on_change = fn, on_lock = fn }) -> boolean | false, err`:
+  `on_lock()` runs when a client calls `org.freedesktop.ScreenSaver.Lock` (or `SetActive(true)`), which is
+  how an idle daemon can ask for the screen to be locked.
   `on_change(active, list)` fires when the inhibitor set changes. Fails if
   another service already owns the name.
 - `idle_inhibit.active() -> boolean`, `idle_inhibit.list() -> { { cookie, app, reason, sender, since }, ... }`.
@@ -1881,7 +1889,9 @@ never stall a frame; `pam.available` reports whether the library was found.
 - `pam.user() -> string`: name of the current account.
 - `pam.start(user, password, opts?, cb) -> handle | nil`: starts an async check;
   `cb(ok, message)` runs from `pam.update()`. `opts` accepts `service` (default
-  `"login"`), `user`, `timeout` (default 30 seconds). `password` may be a Lua
+  `"login"`), `account_service` (a second PAM service for the account check, for
+  setups that use `common-auth` as `service`; see `src/battery/pam.lua`), `user`,
+  `timeout` (default 30 seconds). `password` may be a Lua
   string or an FFI `char[?]` buffer (zeroed right after the fork). The returned
   handle has `cancel()`.
 - `pam.check(user, password, opts?) -> ok, message`: blocking variant.

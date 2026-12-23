@@ -100,6 +100,11 @@ function M.start(o)
         end)
         b:on_method(path, IFACE, "GetActiveTime", function() return "u", 0 end)
         b:on_method(path, IFACE, "SimulateUserActivity", function() xss.reset() end)
+        b:on_method(path, IFACE, "Lock", function() if opts.on_lock then opts.on_lock() end end)
+        b:on_method(path, IFACE, "SetActive", function(args)
+            if args[1] and opts.on_lock then opts.on_lock() end
+            return "b", args[1] and opts.on_lock ~= nil or false
+        end)
     end
 
     -- A client that exits without calling UnInhibit loses its bus name: drop what it held.

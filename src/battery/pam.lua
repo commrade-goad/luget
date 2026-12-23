@@ -16,7 +16,8 @@
 -- want it wiped, pass a `char[?]` ffi buffer instead: it is zeroed right after the fork, and the child
 -- exits as soon as it has an answer. The password is never written to disk or to a pipe.
 --
--- opts: service (default "login"; use a dedicated file, see example/pam.d/animation-engine),
+-- opts: service (default "login"; use a dedicated file, see example/pam.d/animation-engine, or
+--       "common-auth" with account_service = "common-account" to need no file of your own),
 --       user, timeout (seconds before the child is killed, default 30).
 
 local ffi = require("ffi")
@@ -73,7 +74,9 @@ function M.user()
 end
 
 -- Runs in the forked child: never returns.
-local function child_main(wfd, service, user, password)
+local PAM_MODULE_UNKNOWN = 28   -- common-auth has no account lines
+
+local function child_main(wfd, service, user, password, account_service)
     local code, msg = 3, "PAM unavailable"
     local pw
     if type(password) == "string" then pw = password
@@ -102,12 +105,22 @@ local function child_main(wfd, service, user, password)
         rc = libpam.pam_authenticate(h[0], 0)
         if rc == PAM_SUCCESS then
             code = 0
-            rc = libpam.pam_acct_mgmt(h[0], 0)     -- expired or locked accounts must not unlock
-            if rc ~= PAM_SUCCESS then code = 2 end
+            -- expired or locked accounts must not unlock
+            local ah = h
+            local second = false
+            if account_service then
+                ah = ffi.new("pam_handle_t *[1]")
+                if libpam.pam_start(account_service, user, pc, ah) == PAM_SUCCESS then second = true
+                else ah = h end
+            end
+            rc = libpam.pam_acct_mgmt(ah[0], 0)
+            if rc == PAM_MODULE_UNKNOWN then rc = PAM_SUCCESS end
+            if rc ~= PAM_SUCCESS then code = 2; msg = ffi.string(libpam.pam_strerror(ah[0], rc)) end
+            if second then libpam.pam_end(ah[0], rc) end
         else
             code = 1
         end
-        msg = ffi.string(libpam.pam_strerror(h[0], rc))
+        if code ~= 2 then msg = ffi.string(libpam.pam_strerror(h[0], rc)) end
         libpam.pam_end(h[0], rc)
     else
         msg = "pam_start failed (" .. rc .. ")"
@@ -140,7 +153,7 @@ function M.start(user, password, opts, cb)
     end
     if pid == 0 then
         C.close(fds[0])
-        child_main(fds[1], service, user, password)   -- does not return
+        child_main(fds[1], service, user, password, opts.account_service)   -- does not return
     end
     C.close(fds[1])
     C.fcntl(fds[0], F_SETFL, ffi.cast("int", O_NONBLOCK))
