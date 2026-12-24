@@ -340,7 +340,7 @@ local function draw_top_bar_row(frame, should_show_workspaces)
     local is_awake_active = idle_inhibit.active()
     pill_descriptors[#pill_descriptors + 1] = {
         id = "awake",
-        label = is_awake_active and "awake" or "idle",
+        label = is_awake_active and "c\\_/" or "none",
         is_dark = is_awake_active,
         text_color = is_awake_active and COLOR_WHITE or COLOR_FAINT,
         on_click = toggle_awake_inhibitor,
@@ -570,13 +570,13 @@ local function draw_media_section(frame, start_y)
     local buttons_box = section_boxes.by_id.buttons
     local button_font = scene.get_font(FONT_MONO, MEDIA_BUTTON_FONT_SIZE_AT_REFERENCE * ui_scale)
     local transport_buttons = {
-        { label = "|<", is_enabled = active_player.can_go_previous ~= false, action = mpris.previous },
+        { label = "⏮", is_enabled = active_player.can_go_previous ~= false, action = mpris.previous },
         {
-            label = is_playing and "||" or ">",
+            label = is_playing and "⏸" or "▶",
             is_enabled = (is_playing and active_player.can_pause or active_player.can_play) ~= false,
             action = mpris.play_pause,
         },
-        { label = ">|", is_enabled = active_player.can_go_next ~= false, action = mpris.next },
+        { label = "⏭", is_enabled = active_player.can_go_next ~= false, action = mpris.next },
     }
     layout.begin_row({
         x = buttons_box.x,

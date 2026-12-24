@@ -112,18 +112,18 @@ function render()
     if lock.is_locked() then
         lock.render()
     elseif popup.is_open() then
-        if state.wallpaper_needs_redraw then
+        if state.wallpaper_need_redraw then
             for _, view in ipairs(state.views) do
                 draw_wallpaper_view(view)
             end
-            state.wallpaper_needs_redraw = false
+            state.wallpaper_need_redraw = false
         end
         popup.render()
     else
         for _, view in ipairs(state.views) do
             draw_wallpaper_view(view)
         end
-        state.wallpaper_needs_redraw = false
+        state.wallpaper_need_redraw = false
     end
 end
 
