@@ -20,6 +20,7 @@ _Some screenshot:_
 ## Build requirements
 
 - An X11 development package and OpenGL development libraries/headers. Package names vary by distribution.
+- fontconfig (libfontconfig and its development files, e.g. `libfontconfig-dev` on Debian/Ubuntu). It is linked, so `fc-match` is not needed at runtime.
 - A Jai compiler. The official Jai compiler has not been released yet; luget has been tested with the Jai compiler from [**Jacket**](https://github.com/matteopolak/jacket).
 - LuaJIT 2.1, cloned into the repository and built manually before compiling luget.
 

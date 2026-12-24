@@ -125,7 +125,6 @@ loop_wait :: (seconds: float64, windows_exist: bool) {
     if display && windows_exist array_add(*fds, .{fd = XConnectionNumber(display), events = POLLIN});
     if g_watch_fd >= 0 array_add(*fds, .{fd = g_watch_fd, events = POLLIN});
     jobs_collect_fds(*fds);
-    fonts_collect_fds(*fds);
     fd_watches_collect(*fds);
     if fds.count == 0 { sleep_milliseconds(cast(s32) (seconds * 1000)); return; }
     poll(fds.data, cast(u64) fds.count, cast(s32) (seconds * 1000) + 1);
@@ -137,8 +136,6 @@ loop_timeout :: (now: float64, next_frame: float64, fallback_poll: bool) -> floa
     if g_wake_at >= 0 timeout = min(timeout, g_wake_at - now);
     job_wake := jobs_next_wake();
     if job_wake >= 0 timeout = min(timeout, job_wake - now);
-    font_wake := fonts_next_wake();
-    if font_wake >= 0 timeout = min(timeout, font_wake - now);
     if fallback_poll timeout = min(timeout, RELOAD_POLL_SECONDS);
     return max(timeout, 0);
 }

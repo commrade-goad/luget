@@ -63,7 +63,6 @@ main :: () {
         reset_temporary_storage();
         workspace_poll(L);
 
-        if fonts_poll() g_redraw = true;   // a fallback glyph arrived
         if jobs_pump(now) g_redraw = true; // a command finished (and its callback ran)
         fd_watches_pump();                 // descriptors scripts asked to be woken for
 
@@ -133,7 +132,6 @@ main :: () {
     }
 
     script_call(L, *script, "shutdown");
-    fonts_shutdown();
     jobs_shutdown();
     graphics_shutdown();
     windows_destroy_all();

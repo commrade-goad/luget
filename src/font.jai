@@ -17,26 +17,45 @@ get_font :: (path: string, size: int) -> *Simp.Dynamic_Font {
     return Simp.get_font_at_size(directory, name, size);
 }
 
-// The file for a fontconfig pattern such as "Noto Serif:bold:italic". Asked once, then cached.
-// A family fontconfig does not have is reported, and replaced by what it answers with.
+fontconfig_match :: (pattern: string) -> file: string, family: string {
+    parsed := FC.FcNameParse(temp_c_string(pattern));
+    if !parsed return "", "";
+    defer FC.FcPatternDestroy(parsed);
+
+    FC.FcConfigSubstitute(null, parsed, .Pattern);
+    FC.FcDefaultSubstitute(parsed);
+
+    result: FC.FcResult;
+    match := FC.FcFontMatch(null, parsed, *result);
+    if !match return "", "";
+    defer FC.FcPatternDestroy(match);
+
+    file: string;
+    text: *u8;
+    if FC.FcPatternGetString(match, FC.FC_FILE.data, 0, *text) == .Match && text file = copy_string(to_string(text));
+
+    families: [..] string;
+    families.allocator = temporary_allocator;
+    for 0..15 {
+        text = null;
+        if FC.FcPatternGetString(match, FC.FC_FAMILY.data, cast(s32) it, *text) != .Match || !text break;
+        array_add(*families, to_string(text));
+    }
+    return file, join(..families, ",",, temp);
+}
+
 find_font_file :: (pattern: string) -> string {
     found, cached := table_find(*g_font_files, pattern);
     if found return cached;
 
-    result, output, error := run_command("fc-match", "-f", "%{file}\n%{family}", pattern, capture_and_return_output = true);
-    file, family: string;
-    if result.exit_code == 0 {
-        lines := split(output, "\n");
-        if lines.count > 0 file = trim(lines[0]);
-        if lines.count > 1 family = trim(lines[1]);
-    }
+    file, family := fontconfig_match(pattern);
 
     colon := find_index_from_left(pattern, #char ":");
     wanted := to_lower_copy(ifx colon >= 0 then slice(pattern, 0, colon) else pattern,, temp);
     if wanted != "sans" && !contains(to_lower_copy(family,, temp), wanted) {
         log_error("font: no '%', using %\n", wanted, ifx family.count then family else "nothing");
     }
-    table_add(*g_font_files, copy_string(pattern), copy_string(file));
+    table_add(*g_font_files, copy_string(pattern), file);
     return file;
 }
 
@@ -70,7 +89,6 @@ font_entry :: (L: *Lua.lua_State, index: s32) -> *Font_Entry {
 }
 
 Fallback_State :: enum u8 {
-    PENDING;
     FOUND;
     NONE;
 }
@@ -80,16 +98,8 @@ Fallback_Entry :: struct {
     path:  string;
 }
 
-Fallback_Job :: struct {
-    process: Process;
-    started: bool;
-    code:    u32;
-    deadline: float64;
-    output:  [..] u8;
-}
-
-g_fallbacks:     Table(u32, Fallback_Entry);
-g_fallback_jobs: [..] *Fallback_Job;
+g_fallbacks:      Table(u32, Fallback_Entry);  // code point -> the file that has it
+g_fallback_files: [..] string;                 // the files found so far, tried before asking again
 
 Text_Run :: struct {
     text: string;
@@ -113,19 +123,31 @@ font_has :: (font: *Simp.Dynamic_Font, code: u32) -> bool {
 fallback_font :: (code: u32, size: int) -> *Simp.Dynamic_Font {
     entry := table_find_pointer(*g_fallbacks, code);
     if !entry {
-        table_add(*g_fallbacks, code, .{state = .PENDING});
-        job := New(Fallback_Job);
-        job.code = code;
-        job.deadline = seconds_since_init() + 5.0;
-        pattern := tprint("sans:charset=%", formatInt(cast(s64) code, base = 16));
-        job.started = create_process(*job.process, "fc-match", "-f", "%{file}", pattern, capture_and_return_output = true);
-        array_add(*g_fallback_jobs, job);
-        return null;
+        path := find_fallback_file(code, size);
+        table_add(*g_fallbacks, code, .{state = ifx path.count then .FOUND else .NONE, path = path});
+        entry = table_find_pointer(*g_fallbacks, code);
     }
     if entry.state != .FOUND return null;
     font := get_font(entry.path, size);
     if font && font_has(font, code) return font;
     return null;
+}
+
+find_fallback_file :: (code: u32, size: int) -> string {
+    for g_fallback_files {
+        font := get_font(it, size);
+        if font && font_has(font, code) return it;
+    }
+
+    pattern := tprint("sans:charset=%", formatInt(cast(s64) code, base = 16));
+    file, _ := fontconfig_match(pattern);
+    if !file.count return "";
+    if !fallback_usable(file, code) {
+        free(file);
+        return "";
+    }
+    array_add(*g_fallback_files, file);
+    return file;
 }
 
 fallback_usable :: (path: string, code: u32) -> bool {
@@ -135,77 +157,6 @@ fallback_usable :: (path: string, code: u32) -> bool {
     defer FT.FT_Done_Face(face);
     if (face.face_flags & FT.FT_FACE_FLAG_SCALABLE) == 0 return false;
     return FT.FT_Get_Char_Index(face, code) != 0;
-}
-
-fallback_job_read :: (job: *Fallback_Job) -> bool {
-    if !job.started return true;
-    ok, result := get_process_result(*job.process, 0);
-    exited := !ok || result.type != .STILL_RUNNING;
-    out: [1024] u8;
-    err: [1024] u8;
-    while true {
-        ok2, n, e := read_from_process(*job.process, out, err, 0);
-        if !ok2 || (n == 0 && e == 0) break;
-        for 0..min(n, 4096) - 1 array_add(*job.output, out[it]);
-    }
-    return exited;
-}
-
-fonts_poll :: () -> bool {
-    changed := false;
-    now := seconds_since_init();
-    for < g_fallback_jobs {
-        job := it;
-        if job.started && now >= job.deadline kill_process(*job.process);
-        if !fallback_job_read(job) continue;
-
-        entry := table_find_pointer(*g_fallbacks, job.code);
-        if entry {
-            entry.state = .NONE;
-            path := trim(string.{count = job.output.count, data = job.output.data});
-            ok, result := get_process_result(*job.process, 0);
-            if job.started && ok && result.type == .EXITED && result.exit_code == 0
-                && path.count && fallback_usable(path, job.code) {
-                entry.path = copy_string(path);
-                entry.state = .FOUND;
-                changed = true;
-            }
-        }
-        if job.started deinit(*job.process);
-        array_free(job.output);
-        free(job);
-        remove it;
-    }
-    return changed;
-}
-
-fonts_collect_fds :: (fds: *[..] pollfd) {
-    for g_fallback_jobs {
-        if !it.started continue;
-        if !it.process.output.eof array_add(fds, .{fd = it.process.output.handle, events = POLLIN});
-        if !it.process.error.eof  array_add(fds, .{fd = it.process.error.handle,  events = POLLIN});
-    }
-}
-
-// When the loop must wake for a lookup that gets no event: its deadline, or at once if it failed to start.
-// -1 if none is running.
-fonts_next_wake :: () -> float64 {
-    wake: float64 = -1;
-    now := seconds_since_init();
-    for g_fallback_jobs {
-        w := ifx it.started then it.deadline else now;
-        if wake < 0 || w < wake wake = w;
-    }
-    return wake;
-}
-
-fonts_shutdown :: () {
-    for g_fallback_jobs {
-        if it.started { kill_process(*it.process); deinit(*it.process); }
-        array_free(it.output);
-        free(it);
-    }
-    array_reset(*g_fallback_jobs);
 }
 
 // Cuts `text` into runs by the font each part is drawn with.
@@ -508,3 +459,4 @@ font_bindings_register :: (L: *Lua.lua_State) {
 #import "Hash_Table";
 Unicode :: #import "Unicode";
 FT :: #import "freetype";
+FC :: #import "fontconfig";

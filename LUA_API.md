@@ -912,8 +912,11 @@ Color is either:
 | `line_height` | number | font default line spacing | Vertical distance between lines in pixels. |
 
 - `\n` always breaks lines.
-- Missing glyphs use automatic fontconfig fallback fonts; fallback lookups
-  happen in the background and the frame redraws when they arrive.
+- Missing glyphs use automatic fontconfig fallback fonts. The lookup is done
+  in-process with libfontconfig, once per character, and the font is used in
+  the same frame (fonts found earlier are tried first, so a run of CJK text is
+  not one lookup per character). The first use of a large font file takes a
+  moment while FreeType loads it.
 - Returns `w, h`: widest line width and `line_count * line_height`.
   In normalized mode, `x, y` are interpreted as fractions and returned `w, h`
   are normalized fractions too.
@@ -1010,8 +1013,9 @@ become `""` -> `"sans"`. Family name (e.g. `"sans"`, `"Noto Serif"`, `""` ->
   - `size` (number, default `16`; internally clamped to `1..1000` pixels).
   - `bold` (boolean/truthy; ignored for file paths).
   - `italic` (boolean/truthy; ignored for file paths).
-- Family lookup uses `fc-match` with `family[:bold][:italic]`; if the family is
-  not found/does not match, it logs an error and uses what fontconfig returns.
+- Family lookup asks fontconfig (libfontconfig, the same answer as
+  `fc-match`) for `family[:bold][:italic]`; if the family is not found/does not
+  match, it logs an error and uses what fontconfig returns.
 - Returns `nil` if loading fails; otherwise a table
   `{ id = handle, name = name, size = style.size or 16, bold = style.bold,
   italic = style.italic }` with `font` as metatable `__index` (so `f:measure`
