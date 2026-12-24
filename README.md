@@ -20,7 +20,7 @@ _Some screenshot:_
 ## Build requirements
 
 - An X11 development package and OpenGL development libraries/headers. Package names vary by distribution.
-- A Jai compiler. The official Jai compiler has not been released yet; luget has been tested with the Jai compiler from **Jacket by Matteo Polak**.
+- A Jai compiler. The official Jai compiler has not been released yet; luget has been tested with the Jai compiler from [**Jacket**](https://github.com/matteopolak/jacket).
 - LuaJIT 2.1, cloned into the repository and built manually before compiling luget.
 
 ### Build LuaJIT
@@ -28,7 +28,6 @@ _Some screenshot:_
 From the repository root:
 
 ```sh
-git clone https://github.com/LuaJIT/LuaJIT.git src/modules/luajit/LuaJIT
 make -C src/modules/luajit/LuaJIT -j$(nproc)
 ```
 
