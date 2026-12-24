@@ -61,17 +61,16 @@ local MENU_SCREEN_MARGIN_AT_REFERENCE = 8
 local MENU_MAX_SUBMENU_DEPTH = 8
 local MENU_BORDER_THICKNESS_AT_REFERENCE = 1
 
-local ALBUM_ART_SIZE_AT_REFERENCE = 120
 local ALBUM_ART_GAP_AT_REFERENCE = 16
-local MEDIA_TITLE_FONT_SIZE_AT_REFERENCE = 32
-local MEDIA_ARTIST_FONT_SIZE_AT_REFERENCE = 20
-local MEDIA_CLOCK_FONT_SIZE_AT_REFERENCE = 18
+local MEDIA_TITLE_FONT_SIZE_AT_REFERENCE = 26
+local MEDIA_ARTIST_FONT_SIZE_AT_REFERENCE = 18
+local MEDIA_CLOCK_FONT_SIZE_AT_REFERENCE = 16
 local MEDIA_TEXT_LINE_GAP_AT_REFERENCE = 6
 local MEDIA_SEEK_BAR_THICKNESS_AT_REFERENCE = 4
-local MEDIA_SEEK_HIT_HEIGHT_AT_REFERENCE = 24
-local MEDIA_BUTTON_WIDTH_AT_REFERENCE = 64
-local MEDIA_BUTTON_HEIGHT_AT_REFERENCE = 48
-local MEDIA_BUTTON_FONT_SIZE_AT_REFERENCE = 30
+local MEDIA_SEEK_HIT_HEIGHT_AT_REFERENCE = 18
+local MEDIA_BUTTON_WIDTH_AT_REFERENCE = 44
+local MEDIA_BUTTON_HEIGHT_AT_REFERENCE = 34
+local MEDIA_BUTTON_FONT_SIZE_AT_REFERENCE = 24
 
 local SLIDER_FONT_SIZE_AT_REFERENCE = 22
 local SLIDER_ROW_HEIGHT_AT_REFERENCE = 34
@@ -455,7 +454,6 @@ local function draw_media_section(frame, start_y)
     local track_length_in_seconds = (metadata.length or 0) / 1e6
     local album_art_handle = load_album_art_image(metadata.art_url)
 
-    local album_art_size = scene.round_to_nearest_pixel(ALBUM_ART_SIZE_AT_REFERENCE * ui_scale)
     local album_art_gap = scene.round_to_nearest_pixel(ALBUM_ART_GAP_AT_REFERENCE * ui_scale)
     local small_gap = scene.round_to_nearest_pixel(SMALL_ELEMENT_GAP_AT_REFERENCE * ui_scale)
     local line_gap = scene.round_to_nearest_pixel(MEDIA_TEXT_LINE_GAP_AT_REFERENCE * ui_scale)
@@ -472,10 +470,8 @@ local function draw_media_section(frame, start_y)
     local clock_line_height = scene.round_to_nearest_pixel(scene.measure_line_height(clock_font, clock_font_size))
     local has_artist = metadata.artist and metadata.artist ~= ""
 
-    local text_stack_height = title_line_height
-        + (has_artist and (line_gap + artist_line_height) or 0)
-        + line_gap + clock_line_height
-    local info_row_height = album_art_handle and math.max(album_art_size, text_stack_height) or text_stack_height
+    local info_row_height = title_line_height + (has_artist and (line_gap + artist_line_height) or 0)
+    local album_art_size = info_row_height
 
     local seek_hit_height = scene.round_to_nearest_pixel(MEDIA_SEEK_HIT_HEIGHT_AT_REFERENCE * ui_scale)
     local button_width = scene.round_to_nearest_pixel(MEDIA_BUTTON_WIDTH_AT_REFERENCE * ui_scale)
@@ -489,8 +485,8 @@ local function draw_media_section(frame, start_y)
         gap = small_gap,
     })
     layout.item({ id = "info", h = info_row_height })
+    layout.item({ id = "controls", h = button_height })
     layout.item({ id = "seek", h = seek_hit_height })
-    layout.item({ id = "buttons", h = button_height })
     local section_boxes = layout.end_layout()
 
     local info_box = section_boxes.by_id.info
@@ -540,14 +536,9 @@ local function draw_media_section(frame, start_y)
 
     if has_artist then
         draw.text(artist_font, truncate_text_to_width(artist_font, metadata.artist, text_box.w), text_right_x, current_text_y, COLOR_SOFT, { align = "right" })
-        current_text_y = current_text_y + artist_line_height + line_gap
     end
 
     local current_position = state.media_position_in_seconds or 0
-    local clock_text = track_length_in_seconds > 0
-        and (format_media_clock(current_position) .. " / " .. format_media_clock(track_length_in_seconds))
-        or (active_player.status or ""):lower()
-    draw.text(clock_font, clock_text, text_right_x, current_text_y, COLOR_FAINT, { align = "right" })
 
     local seek_box = section_boxes.by_id.seek
     local seek_bar_y = seek_box.y + scene.round_to_nearest_pixel((seek_box.h - seek_bar_thickness) * 0.5)
@@ -567,7 +558,7 @@ local function draw_media_section(frame, start_y)
         end,
     })
 
-    local buttons_box = section_boxes.by_id.buttons
+    local controls_box = section_boxes.by_id.controls
     local button_font = scene.get_font(FONT_MONO, MEDIA_BUTTON_FONT_SIZE_AT_REFERENCE * ui_scale)
     local transport_buttons = {
         { label = "⏮", is_enabled = active_player.can_go_previous ~= false, action = mpris.previous },
@@ -579,18 +570,24 @@ local function draw_media_section(frame, start_y)
         { label = "⏭", is_enabled = active_player.can_go_next ~= false, action = mpris.next },
     }
     layout.begin_row({
-        x = buttons_box.x,
-        y = buttons_box.y,
-        w = buttons_box.w,
-        h = buttons_box.h,
+        x = controls_box.x,
+        y = controls_box.y,
+        w = controls_box.w,
+        h = controls_box.h,
         gap = 0,
-        justify = "end",
         align = "center",
     })
+    layout.item({ id = "clock", grow = 1, h = controls_box.h })
     for button_index = 1, #transport_buttons do
         layout.item({ id = button_index, w = button_width, h = button_height })
     end
     local button_boxes = layout.end_layout()
+
+    local clock_box = button_boxes.by_id.clock
+    local clock_text = track_length_in_seconds > 0
+        and (format_media_clock(current_position) .. "/" .. format_media_clock(track_length_in_seconds))
+        or (active_player.status or ""):lower()
+    draw.text(clock_font, clock_text, clock_box.x, clock_box.y + scene.round_to_nearest_pixel((clock_box.h - clock_line_height) * 0.5), COLOR_FAINT)
 
     for button_index, button_spec in ipairs(transport_buttons) do
         local box = button_boxes.by_id[button_index]
@@ -602,7 +599,7 @@ local function draw_media_section(frame, start_y)
         })
     end
 
-    return buttons_box.y + buttons_box.h
+    return seek_box.y + seek_box.h
 end
 
 local function draw_labeled_slider(frame, row_y, label_text, normalized_level, value_text, is_dimmed, on_set, on_toggle, on_scroll)
