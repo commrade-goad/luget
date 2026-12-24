@@ -1,4 +1,3 @@
--- sysfs.lua: tiny helpers for /sys (and /proc) files, shared by battery.lua and brightness.lua.
 local ffi = require("ffi")
 
 ffi.cdef[[

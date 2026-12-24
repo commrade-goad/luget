@@ -1,13 +1,3 @@
--- logind.lua: org.freedesktop.login1 on the system bus (needs dbus.lua).
---
---   local logind = require("logind")
---   logind.start{ on_sleep = function() lock() end, on_resume = function() end,
---                 on_lock = function() end, on_unlock = function() end }
---   function update(dt) logind.update() end
---
--- on_sleep fires on PrepareForSleep(true) (lock before suspend), on_resume on PrepareForSleep(false);
--- Lock / Unlock are the signals `loginctl lock-session` sends. logind.inhibit_sleep() takes a "delay"
--- inhibitor so the lock screen can finish drawing before the machine suspends; release() lets it go.
 local dbus = require("dbus")
 local ffi = require("ffi")
 ffi.cdef("int close(int fd);")

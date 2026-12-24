@@ -10,5 +10,5 @@ void main() {
     float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);   // distance outside the box
     float t = clamp(d / pad_px, 0.0, 1.0);
     float a = exp(-3.5 * t * t) * (1.0 - t) * 0.5 * amount;
-    result = vec4(1.0, 1.0, 1.0, a);
+    result = vec4(0.8, 0.8, 0.8, a);
 }

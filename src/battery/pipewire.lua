@@ -1,32 +1,5 @@
--- pipewire.lua: volume, mute and output/input devices of a PipeWire (or PulseAudio) desktop.
---
---   local audio = require("pipewire")
---   audio.start{ on_change = function(s) window.request_redraw() end }     -- push updates
---   function update(dt) audio.update() end
---
---   local s = audio.get()                      -- cached default output: { volume, percent, muted } or nil
---   audio.get("source")                        -- the default input (microphone)
---   audio.set_volume(0.4)                      -- 0..1 (or up to opts.limit); unmutes unless { unmute = false }
---   audio.adjust(-0.05)                        -- relative, from the cached level
---   audio.set_mute(true) / audio.set_mute("toggle") / audio.toggle_mute()
---   audio.set_volume(0.8, { target = "source" })      -- "sink" (default), "source", or a node id / name
---   audio.devices(function(d) end)             -- d.sinks / d.sources: { id, name, default, volume, muted }
---   audio.set_default(id, function(ok) end)    -- make a device the default (wpctl)
---   audio.read_sync()                          -- one short blocking read, for scripts that need it right now
---
--- Why not libpipewire through ffi: setting a volume means building SPA pods (the builder is static inline,
--- so it is not exported), and its callbacks run on PipeWire's own thread, which LuaJIT callbacks must not.
--- `wpctl` (WirePlumber) already does all of it, so every read and write is one short `wpctl` run, and the
--- changes made by anybody else (a volume key, pavucontrol, a headset) arrive through one long-lived
--- `pactl subscribe`, which pipewire-pulse answers on a PipeWire system too. Without pipewire-pulse the module
--- polls instead. Without wpctl it falls back to `pactl` for volume and mute (devices need wpctl).
---
--- wpctl exits 0 even when it fails ("Translate ID error", "Node not found"), so output is parsed, never the
--- exit code.
-
 local ffi = require("ffi")
 
--- Declared one at a time: another module may have declared the same function already.
 for _, decl in ipairs({
     "int fork(void);",
     "void _exit(int status);",
@@ -54,10 +27,6 @@ local function now()
     local ok, sysfs = pcall(require, "sysfs")
     return ok and sysfs.now and sysfs.now() or os.clock()
 end
-
--- ============================================================
--- Parsing (exported for tests)
--- ============================================================
 
 -- "Volume: 0.45" / "Volume: 0.45 [MUTED]"
 function M.parse_wpctl_volume(out)

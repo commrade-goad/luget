@@ -1,27 +1,7 @@
--- battery.lua: battery and AC state from /sys/class/power_supply, with optional UPower push updates.
---
---   local battery = require("battery")
---   local b = battery.read()          -- first battery: percent, status, watts, time_remaining ...
---   battery.start{ on_change = function(b) window.request_redraw() end }
---   function update(dt) battery.update() end
---
--- battery.read([name]) -> {
---   name, status ("Charging" "Discharging" "Full" "Not charging" ...), percent, plugged (bool),
---   energy_now / energy_full / energy_full_design (Wh), watts (W, power draw), voltage (V),
---   time_remaining (seconds to empty or to full, nil when unknown), health (percent of design capacity),
---   cycle_count, technology, manufacturer, model, charge_start_threshold, charge_end_threshold }
--- battery.list() -> names of all batteries.   battery.ac() -> true when mains/USB power is online.
--- battery.set_charge_thresholds(start, stop)   (needs root or a udev rule; not all laptops have it)
--- battery.upower() -> list of UPower device property tables (State, Percentage, EnergyRate, Capacity ...).
---
--- start{} subscribes to UPower's PropertiesChanged/DeviceAdded/DeviceRemoved on the system bus when it
--- exists, so changes arrive as they happen, and re-reads sysfs at most every `poll` seconds as well
--- (default 30; `poll_discharging`, default 10, while on battery). Without UPower it just polls.
-
 local sysfs = require("sysfs")
 
 local M = {}
-M.root = "/sys/class/power_supply"   -- tests point this at a fake tree
+M.root = "/sys/class/power_supply"
 
 local function supply(name) return M.root .. "/" .. name end
 local function type_of(name) return sysfs.read(supply(name) .. "/type") end

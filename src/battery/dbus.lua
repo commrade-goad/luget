@@ -1,26 +1,3 @@
--- dbus.lua: a small D-Bus client/server on libdbus-1 through LuaJIT ffi (no C, no Jai).
---
---   local dbus = require("dbus")
---   local bus = dbus.connect("session")            -- or "system"; nil, err when there is no bus
---   local ok, r = bus:call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
---                          "GetNameOwner", "s", { "org.freedesktop.DBus" })  -- ok, { "org.freedesktop.DBus", n = 1 }
---   bus:request_name("org.example.Thing")
---   bus:on_method("/org/example/Thing", "org.example.Thing", "Ping", function(args, msg)
---       return "s", "pong"                          -- reply signature, values (or return nothing)
---   end)
---   bus:subscribe({ interface = "org.freedesktop.DBus", member = "NameOwnerChanged" },
---                 function(msg) print(msg.member, unpack(msg.args)) end)
---   bus:emit("/org/example/Thing", "org.example.Thing", "Changed", "u", 3)   -- sig, values...
---   -- Incoming messages arrive by themselves: the connection is watched with loop.watch_fd, so the engine
---   -- sleeps until the bus has something. (With dbus.connect(which, { watch = false }) call bus:poll()
---   -- from update() and window.wake_in() a timer instead.)
---
--- Signatures use D-Bus syntax: basic types (y b n q i u x t d s o g h), arrays "as", "ai",
--- dicts "a{sv}", structs "(si)" and variants "v" (pass { "s", "text" }, or a plain
--- string/number/boolean to let it pick s / d / b). Incoming values are decoded the same way:
--- arrays are lists, dicts are tables, variants are unwrapped.
--- Calls block until the reply arrives (default timeout 2 s), so keep them to local services.
-
 local ffi = require("ffi")
 
 ffi.cdef[[

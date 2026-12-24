@@ -1,14 +1,3 @@
--- xss.lua: X11 idle time through the MIT-SCREEN-SAVER extension (libXss), in pure LuaJIT ffi.
--- It opens a connection of its own, so it never touches the engine's display.
---
---   local xss = require("xss")
---   xss.idle()                       -- seconds since the last keyboard/mouse input (nil if unavailable)
---   xss.reset()                      -- same effect as input activity for the screensaver/DPMS timers
---   xss.suspend(true)                -- ask the server not to blank while this client is connected
---   local w = xss.watch{ after = 300, poll = 1, on_idle = function() end, on_active = function() end }
---   w:stop()
---   function update(dt) xss.update() end    -- drives the watchers, and re-arms window.wake_in()
-
 local ffi = require("ffi")
 
 ffi.cdef[[

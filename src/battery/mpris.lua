@@ -1,22 +1,3 @@
--- mpris.lua: control and watch media players (org.mpris.MediaPlayer2.*) on the session bus.
--- Needs dbus.lua. Players are found by name, read once with Properties.GetAll, and then kept current
--- from PropertiesChanged; Position is not signalled by MPRIS, so it is read when you ask for it.
---
---   local mpris = require("mpris")
---   mpris.start{ on_change = function(players) window.request_redraw() end }
---   function update(dt) mpris.update() end
---
---   local p = mpris.active()          -- the playing player, else the most recently active one
---   p.identity, p.status, p.metadata.title, p.metadata.artist, p.metadata.length (µs), p.volume ...
---   mpris.play_pause()  mpris.next()  mpris.previous()  mpris.stop()   -- on the active player, or pass a player
---   mpris.seek(10e6)    mpris.set_position(0)  mpris.set_volume(0.5)  mpris.raise()  mpris.quit()
---   mpris.position(p)                 -- seconds, read now (one short blocking call)
---
--- player fields: name (bus name), id, owner, identity, desktop_entry, status ("Playing", "Paused",
--- "Stopped"), loop, shuffle, volume, rate, can_{control,play,pause,seek,go_next,go_previous,raise,quit},
--- metadata { title, artist (string, joined), artists (list), album, length (µs), art_url, track_id, url, raw },
--- last_active (monotonic seconds).
-
 local dbus = require("dbus")
 
 local M = {}

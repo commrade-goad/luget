@@ -1,27 +1,10 @@
--- brightness.lua: backlight and keyboard backlight, read from sysfs and written without root.
---
---   local brightness = require("brightness")
---   brightness.get()                      -- percent, raw, max   (first backlight)
---   brightness.set(40)                    -- percent; returns true, "logind" | "sysfs" | "brightnessctl"
---   brightness.set(30, { device = "intel_backlight" })
---   brightness.adjust(-5)                 -- relative, clamped to 1..100 so the screen never goes black
---   brightness.devices()                  -- { { class, name, kind, value, max, percent, power, path }, ... }
---   brightness.keyboard()                 -- keyboard backlight devices (leds/*kbd_backlight)
---   brightness.set(50, { device = "tpacpi::kbd_backlight", class = "leds" })
---   brightness.ddc_get(function(percent, max) end)       -- external monitors (ddcutil, slow: async)
---   brightness.ddc_set(60, { display = 1 }, function(ok) end)
---
--- Writing tries, in order: org.freedesktop.login1.Session.SetBrightness on the system bus (works for the
--- active session under systemd-logind and elogind), a direct sysfs write (needs a udev rule or root),
--- then `brightnessctl`. Change the order with opts.methods = { "sysfs", "logind" }.
-
 local sysfs = require("sysfs")
 
 local M = {}
-M.root = "/sys/class"        -- tests point this at a fake tree
+M.root = "/sys/class"
 
 local RANK = { raw = 1, platform = 2, firmware = 3 }
-local sysbus   -- system bus connection for logind, created on first use
+local sysbus
 
 local function read_device(class, name)
     local path = M.root .. "/" .. class .. "/" .. name
@@ -92,7 +75,6 @@ end
 local function via_sysfs(d, raw) return sysfs.write(d.path .. "/brightness", raw) end
 
 local function via_brightnessctl(d, raw)
-    -- Fire and forget through the engine's job runner when there is one; otherwise block briefly.
     local cmd = { "brightnessctl", "-q", "-d", d.name, "-c", d.class, "set", tostring(raw) }
     if proc and proc.exec then proc.exec(cmd, { timeout = 3, queue = "brightness" }, function() end) return true end
     local ok = os.execute(table.concat(cmd, " ") .. " >/dev/null 2>&1")

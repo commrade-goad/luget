@@ -18,7 +18,7 @@ M.COLOR_SOFT = "#3a3a3a"
 M.COLOR_FAINT = "#9a9a9a"
 M.COLOR_TRACK = "#26262622"
 M.COLOR_WHITE = "#ffffff"
-M.COLOR_HIT_SURFACE = "#00000005"
+M.COLOR_HIT_SURFACE = "#00000004"
 
 -- Reference layout metrics (scaled smoothly from the live window size).
 local REFERENCE_WINDOW_HEIGHT_IN_PIXELS = 1080

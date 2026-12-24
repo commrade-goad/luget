@@ -9,7 +9,7 @@ local popup = require("popup")
 local scene = require("scene")
 local widgets = require("widgets")
 
-local WALLPAPER_TARGET_FPS = 15
+local WALLPAPER_TARGET_FPS = 30
 local MINUTE_WAKE_SLACK_IN_SECONDS = 0.05
 
 wallpaper_state = wallpaper_state or {

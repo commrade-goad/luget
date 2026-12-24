@@ -1,18 +1,3 @@
--- idle_inhibit.lua: serves org.freedesktop.ScreenSaver on the session bus (what browsers, mpv, video
--- players call to keep the screen awake) and keeps the X screensaver / DPMS timers from firing
--- while anyone holds an inhibitor. Built on dbus.lua and xss.lua.
---
---   local inhibit = require("idle_inhibit")
---   inhibit.start{ poll = 0.25, keepalive = 30, on_change = function(active, list) end }
---   function update(dt) inhibit.update() end
---
---   inhibit.active()        -- true while any inhibitor is held
---   inhibit.list()          -- { { cookie, app, reason, sender, since }, ... }
---   local h = inhibit.hold("my widget", "playing")   -- an inhibitor of our own
---   h:release()
---
--- Inhibitors owned by a client that exits or crashes are dropped when its bus name disappears.
-
 local dbus = require("dbus")
 local xss = require("xss")
 
