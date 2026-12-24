@@ -2,10 +2,7 @@
 
 **luget** (“Lua widget”) is an immediate-mode widget system for X11, scripted in Lua. It includes windowing, drawing, input, and built-in Lua modules for building desktop widgets and small graphical applications.
 
-> **Platform:** X11 only.
-
 _Some screenshot:_
-![example rikka-wall config - Desktop + Overlay](./.github/on_desktop.png)
 ![example rikka-wall config - Popup/overlay mode](./.github/overlay.png)
 
 ## Features
