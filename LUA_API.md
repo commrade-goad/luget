@@ -8,6 +8,10 @@ The engine embeds **LuaJIT** and opens its standard libraries (`string`, `table`
 `math`, `io`, `os`, `package`, `debug`, `bit`, `jit`, ...). Everything documented
 below is added on top of those standard libraries.
 
+luget runs on **Wayland** and needs a compositor with `wlr-layer-shell`. A window is
+a layer surface (bar, panel, wallpaper, overlay), a popup of one, or a lock screen
+surface. There are no ordinary desktop windows with title bars.
+
 ---
 
 ## Table of contents
@@ -24,21 +28,22 @@ below is added on top of those standard libraries.
 10. [`key` module](#key-module)
 11. [`clipboard` module](#clipboard-module)
 12. [`workspace` module](#workspace-module)
-13. [`draw` module](#draw-module)
-14. [`font` module](#font-module)
-15. [`image` module](#image-module)
-16. [`shader` module](#shader-module)
-17. [`buffer` module](#buffer-module)
-18. [Built-in `require("surface")`](#built-in-requiresurface)
-19. [Built-in `require("utf8")`](#built-in-requireutf8)
-20. [Built-in `require("textbox")`](#built-in-requiretextbox)
-21. [`proc` module](#proc-module)
-22. [`loop` module](#loop-module)
-23. [Key names accepted by key APIs](#key-names-accepted-by-key-apis)
-24. [Cursor shape names](#cursor-shape-names)
-25. [Modifier names for `has_mod`](#modifier-names-for-has_mod)
-26. [EWMH window types](#ewmh-window-types)
-27. [Embedded Lua modules](#embedded-lua-modules)
+13. [`session` module](#session-module)
+14. [`idle` module](#idle-module)
+15. [`draw` module](#draw-module)
+16. [`font` module](#font-module)
+17. [`image` module](#image-module)
+18. [`shader` module](#shader-module)
+19. [`buffer` module](#buffer-module)
+20. [Built-in `require("surface")`](#built-in-requiresurface)
+21. [Built-in `require("utf8")`](#built-in-requireutf8)
+22. [Built-in `require("textbox")`](#built-in-requiretextbox)
+23. [`proc` module](#proc-module)
+24. [`loop` module](#loop-module)
+25. [Key names accepted by key APIs](#key-names-accepted-by-key-apis)
+26. [Cursor shape names](#cursor-shape-names)
+27. [Modifier names for `has_mod`](#modifier-names-for-has_mod)
+28. [Embedded Lua modules](#embedded-lua-modules)
 
 ---
 
@@ -52,6 +57,8 @@ The following modules are created as globals at startup:
 - `key`
 - `clipboard`
 - `workspace`
+- `session`
+- `idle`
 - `draw`
 - `font`
 - `image`
@@ -64,7 +71,7 @@ The following are loaded on demand with `require` rather than created as globals
 
 - Embedded Lua modules: `surface`, `textbox`, `utf8`, `battery`, `brightness`,
   `dbus`, `idle_inhibit`, `layout`, `logind`, `mpris`, `pam`, `pipewire`,
-  `sysfs`, `xss`. See [Embedded Lua modules](#embedded-lua-modules).
+  `sysfs`, `systray`. See [Embedded Lua modules](#embedded-lua-modules).
 - Any normal Lua files next to the script or on the standard Lua `package.path`.
 
 General rules:
@@ -92,7 +99,7 @@ General rules:
   ignored, but some APIs return `nil`/`false`/empty values as documented. Many
   `win` methods return early on an invalid window handle **before** checking
   their other arguments; strict boolean methods (`set_input_enabled`,
-  `set_click_through`, `set_wm_input`/`set_focusable`, `set_resizable`) still
+  `set_click_through`, `set_focusable`) still
   validate their boolean argument regardless of handle validity.
 - Frames:
   - `update(dt)` runs every frame while animating, and on every wake-up while in
@@ -122,8 +129,8 @@ functions. All are optional; missing ones are simply skipped.
 | `render()` | none | Once per due frame, if defined. If `render` is not defined, `draw()` is used instead. |
 | `draw()` | none | Fallback for `render()`. Only used when there is no global `render` function. |
 | `shutdown()` | none | Once when the main loop exits (after `window.quit()`, closing the last window, etc.), before windows and GPU objects are torn down. |
-| `on_monitors_changed(monitors)` | `monitors`: same array as `monitor.get_all()` | When XRandR reports a monitor configuration change after the first window has been created. |
-| `on_workspace_changed(state)` | `state`: same table as `workspace.state()` | When any watched EWMH root/client property changes. Without this global the workspace poll loop is skipped; `workspace.state()` / `workspace.switch()` still select the root watch. |
+| `on_monitors_changed(monitors)` | `monitors`: same array as `monitor.get_all()` | When a monitor is added, removed or changes, after the first window has been created. |
+| `on_workspace_changed(state)` | `state`: same table as `workspace.state()` | When the compositor reports a workspace change. |
 
 Other loop behavior:
 
@@ -197,6 +204,10 @@ follows the same convention at their documented positions.
 
 ## Coordinate systems
 
+Sizes and positions are in **logical** units: on a scaled monitor the compositor's
+scale (including fractional ones) is applied for you, and `win:get_scale()` tells you
+it.
+
 Windows have a coordinate system selected at creation with
 `coords = "pixels"` (default) or `coords = "normalized"`, changeable at runtime
 with `win:set_coords`. Buffers and `Surface`s are always pixel-based.
@@ -222,7 +233,7 @@ In **normalized** mode on the active window:
   automatic normalized scaling; they use the numeric values as target pixels.
 - Mouse position APIs: `win:get_mouse_pos()` is always window-local pixels;
   `win:get_mouse_pos_norm()` returns fractions of the window size.
-  `mouse.get_global_pos()` is always root/screen pixels.
+  A Wayland client is not told where the pointer is outside its own windows.
 
 One frame may draw to multiple windows. The active drawing target is the last
 window passed to `win:begin_drawing()` / `win:clear()`, or a buffer while inside
@@ -234,63 +245,42 @@ window passed to `win:begin_drawing()` / `win:clear()`, or a buffer while inside
 
 ### `window.create(opts?) -> window_object | nil`
 
-Creates a window. Returns a Lua window object (`{ id = N }` with methods) or
-`nil` if monitor resolution/creation fails. `opts` is optional; with no table,
-defaults are used.
-
-Recognized `opts` fields:
+Creates a layer surface (or a lock surface, see [`session`](#session-module)). Returns
+a window object (`{ id = N }` with methods), or `nil` when the options are wrong or the
+monitor does not exist.
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `x`, `y` | number | `0`, `0` | Window position in pixels. With `monitor`/fullscreen, added to the resolved monitor origin. |
-| `w`, `h` | number | `800`, `600` | Window size in pixels. |
-| `title` | string | `"window"` | Window title. |
-| `msaa` | number | `0` | MSAA sample count. |
-| `fps` | number | unchanged (initial 60) | Sets the **global** target FPS (shared by all windows). |
-| `override_redirect` | boolean | `false` | Bypass the window manager. |
-| `keep_below` | boolean | `true` for `desktop` windows, else `false` | Stay at the bottom of the stacking order: the window puts itself back whenever something raises it or another window ends up below it (a window manager restart or reload, a bar being restacked). Rate-limited to 20 times per second so a window manager that keeps fighting it cannot make it spin. |
-| `ewmh_type` | string or array of strings | none | One or more EWMH window types; see [EWMH window types](#ewmh-window-types). Unknown entries log and are ignored. |
-| `wm_class` | `{ res_name, res_class }` (array indices `1`, `2`) | none | Both must be non-empty strings to set `WM_CLASS`. |
-| `strut` | table | none | `{ edge = "top"\|"bottom"\|"left"\|"right", thickness = N, start = ?, stop = ? }`. Applied only with a valid edge and `thickness > 0`. Negative/omitted `start`/`stop` mean the monitor span in the window's monitor. |
-| `monitor` | number, string, or table | none | Target monitor: 1-based index, monitor name, `"primary"`, `"all"` (bounding box of all monitors), or `{ x, y, w, h }` with `w > 0, h > 0`. With `fullscreen=false`, monitor origin is added to `x, y`. |
-| `fullscreen` | boolean | `false` | Use the full resolved monitor rectangle. If no `monitor` given, uses the primary monitor (or fails with `nil` if none). |
-| `input` | boolean | `true` | `false` disables input (click-through). |
-| `click_through` | boolean | `false` | `true` disables input (takes precedence over `input`). |
-| `resizable` | boolean | `true` | `false` pins `WM_NORMAL_HINTS` min/max to the current size. |
-| `coords` | string | `"pixels"` | `"pixels"` or `"normalized"`. Invalid value logs and returns `nil`. |
-| `decorations` | boolean | `true` | `false` asks the WM for no frame or title bar (`_MOTIF_WM_HINTS`). |
-| `wm_input` | boolean | `true` | `WM_HINTS.input` focusability hint. `false` creates a non-focus-stealing window (bars, panels). |
-| `desktop` | string or number | none (default `0xFFFFFFFF` for `desktop`/`dock` types) | 0-based EWMH desktop index (negative clamped to `0`), or `"all"` / `"sticky"` for all workspaces (`0xFFFFFFFF`). Other strings log an error. |
-| `sticky` | boolean | `false` | `true` puts the window on all workspaces (`desktop` = `"all"`) and adds the `"sticky"` EWMH state. |
-| `state` | string or array of strings | none | EWMH state name(s) to add before mapping; **replaces** the default state list and any states added by `sticky`. See `win:set_state` for accepted names. |
+| `layer` | string | `"top"` | `"background"` (wallpaper), `"bottom"`, `"top"` (bars), `"overlay"` (above fullscreen windows), or `"lock"`. |
+| `anchor` | string or array | none | Edges to stick to: `"top"`, `"bottom"`, `"left"`, `"right"`, `"all"`. With no anchor the window is centred. |
+| `w`, `h` | number | `800`, `600` | Size. A side anchored on both ends defaults to `0`, which stretches it. |
+| `margin` | number or table | `0` | Distance from the anchored edges: one number, or `{ top=, right=, bottom=, left= }`. |
+| `x`, `y` | number | none | Place from the monitor's top-left corner. Only used when there is no `anchor`. |
+| `exclusive` | boolean, number, or `"ignore"` | `false` | Space other windows must keep free. `true`: as thick as the window. A number: that much. `"ignore"`: also draw over other bars. |
+| `keyboard` | string | `"on_demand"` | `"none"`, `"on_demand"` (focus on click), or `"exclusive"` (takes the keyboard). |
+| `monitor` | number, string, or table | compositor's choice | 1-based index, output name such as `"eDP-1"`, `"primary"`, or a table from `monitor.get_all()`. |
+| `fullscreen` | boolean | `false` | Anchor all edges, cover the whole monitor, ignore other bars. |
+| `namespace` | string | `title`, else `"luget"` | Name the compositor sees, for its rules. |
+| `fps` | number | unchanged (60) | Sets the **global** target FPS. |
+| `coords` | string | `"pixels"` | `"pixels"` or `"normalized"`. |
+| `cursor` | string | default arrow | See [Cursor shape names](#cursor-shape-names). |
+| `input` | boolean | `true` | `false` lets clicks pass through. |
+| `click_through` | boolean | `false` | `true` is the same as `input = false`. |
+| `inhibit_idle` | boolean | `false` | Keep the session awake while this window is shown. |
 
-Other behavior:
+A bar:
 
-- EWMH type, WM class, strut, size hints, WM input hint, input shape, desktop,
-  and states are applied before mapping so the WM sees them from the start.
-- If `ewmh_type` includes `"desktop"` or `"dock"`, the window defaults to all
-  workspaces with `"sticky"`, `"skip_taskbar"`, and `"skip_pager"` states;
-  `"desktop"` also adds `"below"`. Providing `state` replaces that whole state
-  list, while `sticky` and `desktop` can still override the workspace.
-- The first created window becomes the active GL window immediately, so
-  `Surface`/`buffer` objects can be created inside `init()` right after
-  `window.create()`.
-- Invalid `monitor` values log an error and return `nil`.
+```lua
+window.create({ anchor = { "top", "left", "right" }, h = 32, exclusive = true })
+```
+
+A layer window whose monitor is unplugged comes back when the monitor does. One the
+compositor closes for another reason stays closed (`win:is_open()` is `false`).
 
 ### `window.create_mirror(opts?) -> { win, ... } | nil`
 
-Creates one window per targeted monitor. Same option fields as `window.create`
-for visual/behavior settings; `x/y/w/h` act as offsets/base size when not
-fullscreen.
-
-- `monitor` omitted or `"all"`: create one window for every monitor.
-- `monitor` set to `"primary"`, an index, a name, or a `{x, y, w, h}` table:
-  create one window for that specific monitor.
-- `fullscreen = true`: each window fills its target monitor.
-- `fullscreen = false`: each window is placed at `monitor.x + x`,
-  `monitor.y + y` with size `w x h` (defaults `0,0`, `800x600`).
-- Returns an array of created window objects, or `nil` if there are no monitors,
-  the monitor option is invalid, or no windows could be created.
+One window per monitor, with the same options. With `monitor` omitted or `"all"` every
+monitor gets one; otherwise only the one named. Returns `nil` if none was created.
 
 ### `window.set_fps(fps)`
 
@@ -335,302 +325,137 @@ The soonest of multiple calls wins. No return.
 
 ## `win` object methods
 
-All methods below are called on the object returned by `window.create` /
-`window.create_mirror`, e.g. `win:get_size()`. They can also be called using
-colon syntax on a table containing `id`, or with the underlying integer ID via
-the engine's internal helpers.
+All methods are called on the object returned by `window.create`,
+`window.create_mirror` or `win:popup`, e.g. `win:get_size()`.
 
 ### Lifecycle and visibility
 
 #### `win:is_open() -> boolean`
 
-`true` while the window handle is valid and not closed/quit. A hidden window is
-still open.
+`true` while the window is valid and not closed. A hidden window is still open.
 
 #### `win:should_close() -> boolean`
 
-`true` if the handle is invalid or the window has been closed/quit.
+`true` if the handle is invalid or the window has been closed, by you or by the
+compositor. A popup dismissed by a click outside ends up here.
 
 #### `win:close()`
 
-Marks the window as closed and unmaps/hides it. No return. The window slot is
-still allocated until `destroy()` or engine teardown; `is_open()` becomes
-`false`.
+Closes the window and its popups.
 
 #### `win:destroy()`
 
-Destroys the X window and frees the slot. No return. If called on a window
-table, sets `win.id = 0`, so later methods on that object are invalid/no-op.
-Other windows become active if needed.
+Closes and frees the window. On a window object, sets `win.id = 0`.
 
 #### `win:show()` / `win:map()`
 
-Maps the window. No return. Calling on an invalid handle does nothing.
+Shows a hidden window.
 
 #### `win:hide()` / `win:unmap()`
 
-Unmaps the window. No return. Does not mark it closed.
+Hides the window without closing it. A popup cannot be hidden and reshown, so this
+closes it.
 
 ### Drawing and presentation
 
 #### `win:begin_drawing([r, g, b, a])`
 
-Binds this window as the active GL render target. No return.
-
-- Ends any open frame/buffer/clip stack from the previous active target.
-- If **any** argument is supplied (`r` present), clears the window using
-  `r, g, b, a`; missing components default to `0.0`. The clear color is also
-  stored as the window's X background pixel, preventing resize flashes.
-- With no arguments, binds the window without clearing.
-- No-op for invalid/closed windows.
+Makes this window the drawing target. With arguments it also clears, missing
+components being `0`. An alpha below `1` gives a see-through window. Does nothing
+for a closed window.
 
 #### `win:clear([r, g, b, a])`
 
-Clears the window using `r, g, b, a` (missing components default to `0.0`). If a
-buffer is currently active or another window is active, it ends that frame and
-switches to this window first. Updates the resize background pixel. No return.
+Clears the window, switching to it first if needed.
 
 #### `win:end_drawing()`
 
-Ends the current frame: closes any unfinished buffers left open by the script,
-resets clips, flushes immediate geometry, draws an error banner if a script
-error is active, swaps the window buffers, and resets the drawing flag. No
-return. No-op for invalid/closed windows.
+Finishes the frame and shows it, with the error banner if a script error is active.
+
+### Layer surface
+
+These do nothing on popups unless noted.
+
+| Method | Meaning |
+| --- | --- |
+| `win:set_anchor(...)` | Edge names, as arguments or one array. |
+| `win:set_margin(top, right?, bottom?, left?)` / `win:set_margin(table)` | Distance from the anchored edges. |
+| `win:set_exclusive_zone(value)` | `true`, `false`, a number, or `"ignore"`. |
+| `win:set_layer(name)` | `"background"`, `"bottom"`, `"top"`, `"overlay"`. |
+| `win:set_keyboard(mode)` | `"none"`, `"on_demand"`, `"exclusive"`. |
+| `win:set_monitor(monitor)` | Move to another monitor. |
+| `win:get_monitor()` | Monitor table it is shown on, or `nil`. Works on popups. |
+| `win:get_scale()` | Physical pixels per logical unit. Works on popups. |
+| `win:set_focusable(bool)` / `win:is_focusable()` | `false` is keyboard mode `"none"`, `true` is `"on_demand"`. |
+| `win:grab_input()` / `win:ungrab_input()` | Switch to keyboard mode `"exclusive"` and back. `grab_input` returns `false` on a popup. It does not capture the pointer outside the window. |
+| `win:inhibit_idle(on?)` | Keep the session awake while shown (default `true`). Returns `false` if unsupported. Works on popups. |
+
+### Popups
+
+#### `win:popup(opts) -> popup | nil`
+
+Opens a popup (menu, tooltip) attached to `win`. It is a window of its own: draw into
+it and read its input like any other. `nil` until the parent has been shown.
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `w`, `h` | `200`, `100` | Size. |
+| `x`, `y` | `0`, `0` | Where its top-left goes, in the parent. |
+| `rect` | none | `{ x, y, w, h }` in the parent; the popup opens below it. |
+| `anchor` | `"top_left"` (`"bottom_left"` with `rect`) | Point of the rectangle: `"center"`, `"top"`, `"bottom"`, `"left"`, `"right"`, `"top_left"`, `"top_right"`, `"bottom_left"`, `"bottom_right"`. |
+| `gravity` | `"bottom_right"` | Which way it grows, same names. |
+| `offset_x`, `offset_y` | `0` | Extra shift. |
+| `grab` | `false` | Take the keyboard and close on a click outside. A grabbing popup replaces its sibling popups. Under a parent that cannot take the keyboard (`keyboard = "none"`), some compositors dismiss it at once. |
+| `coords`, `cursor`, `input`, `click_through` | | As in `window.create`. |
+
+Call it from a click handler when using `grab`. The compositor moves or flips a popup
+that would leave the screen.
 
 ### Geometry and coordinates
 
 #### `win:set_pos(x, y)`
 
-Moves the window to root coordinates `x, y` via `XMoveWindow`. Requires integer
-numbers. No return. The window manager may override placement.
+Anchors the window top-left and sets its margins: distance from its monitor's corner.
 
 #### `win:get_pos() -> x, y`
 
-Returns the window's current root position in pixels (integers), queried from X.
-Returns `0, 0` for an invalid handle.
+The left and top margins. Wayland does not tell a client where its window ended up.
 
 #### `win:set_size(w, h)`
 
-Resizes the window. Requires integer numbers; ignores `w <= 0` or `h <= 0`. No
-return. Also updates `WM_NORMAL_HINTS` if the window is non-resizable and
-updates the engine's cached size.
+`0` stretches a side that is anchored on both ends.
 
 #### `win:get_size() -> w, h`
 
-Returns the current cached window width and height in pixels (integers). Returns
-`0, 0` for invalid handles.
+The size the compositor gave the window.
 
-#### `win:set_coords(mode)`
+#### `win:set_coords(mode)` / `win:get_coords()`
 
-Sets the drawing coordinate system to `"pixels"` or `"normalized"`. Required
-string; unknown values log an error and leave the previous mode unchanged. No
-return.
-
-#### `win:get_coords() -> "pixels" | "normalized"`
-
-Current coordinate system. Returns `"pixels"` for an invalid handle.
-
-#### `win:set_resizable(enabled)`
-
-Strict boolean. No return. `false` pins min and max size to the current window
-size (and updates them if `set_size` is called later); `true` removes
-`WM_NORMAL_HINTS` constraints.
-
-#### `win:is_resizable() -> boolean`
-
-`true` if resizable; `false` for invalid handles.
+`"pixels"` or `"normalized"`.
 
 #### `win:get_time() -> number`
 
-Seconds since program start (float).
+Seconds since program start.
 
-### Titles, classes, types, and struts
+### Input shaping and cursors
 
-#### `win:set_title(title)`
-
-Required string. Sets `WM_NAME` (`XStoreName`). No return.
-
-#### `win:set_ewmh_type(type1, type2, ...)`
-
-Required string arguments, one or more valid EWMH type names (see
-[EWMH window types](#ewmh-window-types)). ORs all recognized flags and replaces
-the `_NET_WM_WINDOW_TYPE` property. Unknown names log an error and are ignored.
-If no names are valid, does nothing. No return.
-
-#### `win:set_wm_class(res_name, res_class)` / `win:set_wmclass(res_name, res_class)`
-
-Required strings. Sets `WM_CLASS` (`res_name`, `res_class`). No return.
-
-#### `win:set_strut(edge, thickness, start?, stop?)`
-
-Reserves screen/panel space with `_NET_WM_STRUT_PARTIAL` and
-`_NET_WM_STRUT`. Returns no values.
-
-- `edge`: required string, one of `"left"`, `"right"`, `"top"`, `"bottom"`
-  (unknown edge logs and does nothing).
-- `thickness`: required integer, reserved thickness in pixels.
-- `start`, `stop`: optional integers, default `-1`. Negative values mean the
-  monitor's edges along the strut axis, so omitting them spans only the monitor
-  containing the window. Non-negative values are explicit screen coordinates.
-- The reserved strip is computed relative to the window's current monitor, so a
-  bar on a secondary monitor reserves only the appropriate screen-edge gap.
-
-#### `win:clear_strut()`
-
-Deletes `_NET_WM_STRUT_PARTIAL` and `_NET_WM_STRUT`. No return.
-
-### Input shaping, click-through, and cursors
-
-#### `win:set_input_enabled(enabled)`
-
-Strict boolean. No return. `true` restores the full-window XShape input region;
-`false` makes the whole window click-through. Logs an error and does nothing if
-the XShape extension is unavailable.
-
-#### `win:is_input_enabled() -> boolean`
-
-`true` if the window accepts input (full or partial input shape), `false` if
-click-through or invalid.
-
-#### `win:set_click_through(enabled)`
-
-Strict boolean. No return. `true` is equivalent to `set_input_enabled(false)`;
-`false` restores full-window input.
-
-#### `win:set_input_rects(rects?) -> boolean` (valid window)
-
-Replaces the window's XShape input region.
-
-- `nil` / omitted: restores the full-window input region. Returns the boolean
-  result of restoring it.
-- A table of rect tables, e.g. `{ {x=0,y=0,w=200,h=80}, ... }`, or a single rect
-  table `{x=0,y=0,w=200,h=80}`.
-  - Rect keys: `x`, `y` default `0`; `w`/`width`, `h`/`height` accepted.
-  - Rects with `w <= 0` or `h <= 0` are skipped.
-  - If no valid rects remain, the whole window becomes click-through.
-  - Coordinates are window-local pixels, independent of `coords` mode.
-- Returns `true` on success, `false` if XShape is unavailable.
-- If argument is a non-table/non-nil, logs an error and returns `false`.
-- If the window handle itself is invalid, returns **zero values**.
-
-#### `win:clear_input_rects() -> boolean`
-
-Resets the input shape to the full window. Returns `true` on success, `false` if
-the handle is invalid or XShape is unavailable.
-
-#### `win:set_cursor(shape_or_nil)`
-
-Sets the X cursor shape for the window. No return.
-
-- `shape_or_nil`: string name (case-insensitive; accepted names listed in
-  [Cursor shape names](#cursor-shape-names)), an empty string, or `nil`.
-- `nil`, empty string, or any non-string resets to the parent/root default
-  cursor (`XUndefineCursor`).
-- Unknown shape names log an error and leave the current cursor unchanged.
-- Invalid window handles do nothing.
-
-### Window-manager behavior
-
-#### `win:set_wm_input(enabled)` / `win:set_focusable(enabled)`
-
-Strict boolean. No return. Sets `WM_HINTS.input` (`1`/`0`) to hint whether the
-window manager should give this window keyboard focus. Useful for panels/bars
-that should not steal focus.
-
-#### `win:is_wm_input() -> boolean` / `win:is_focusable() -> boolean`
-
-Reads `WM_HINTS.input`. Returns `true` when the hint is absent (ICCCP default),
-and `false` for invalid handles.
-
-#### `win:set_state(name, enabled?)`
-
-Adds or removes an EWMH `_NET_WM_STATE_*` atom. No return.
-
-- `name`: required string. Short names are uppercased and prefixed with
-  `_NET_WM_STATE_` (e.g. `"above"` -> `_NET_WM_STATE_ABOVE`); full
-  `_net_wm_state_*` names are also accepted. `"maximized"` and
-  `"maximized_both"` are conveniences that apply to both
-  `_NET_WM_STATE_MAXIMIZED_VERT` and `_NET_WM_STATE_MAXIMIZED_HORZ`.
-- `enabled`: optional boolean, default `true`. If provided and non-nil it must
-  be a boolean or Lua raises an argument error.
-- If the window has not yet been mapped/known to the WM, the property is edited
-  directly; otherwise a `_NET_WM_STATE` ClientMessage (action ADD=1/REMOVE=0,
-  source=1) is sent to the root window.
-- The WM decides whether to honor a state. Invalid/unknown names log an error and
-  do nothing. No return from the Lua call.
-
-#### `win:get_states() -> { "above", "maximized_vert", ... }`
-
-Reads `_NET_WM_STATE` and returns an array of lowercase state names, stripping
-the `_NET_WM_STATE_` prefix. Examples: `"above"`, `"below"`, `"fullscreen"`,
-`"sticky"`, `"skip_taskbar"`, `"skip_pager"`, `"maximized_vert"`,
-`"maximized_horz"`, `"focused"`, `"demands_attention"`. Returns an empty table
-(not `nil`) for invalid windows or missing/malformed properties.
-
-#### `win:set_desktop(n | "all")`
-
-Moves the window to a 0-based EWMH desktop index or makes it sticky on all
-desktops. No return.
-
-- Number: integer in `0..0xFFFFFFFE`. Out of range logs an error and does
-  nothing.
-- String: case-insensitive `"all"`, `"any"`, or `"sticky"` -> `0xFFFFFFFF`.
-- Any other string logs an error and does nothing.
-- Unmapped windows update `_NET_WM_DESKTOP` directly; mapped windows send a
-  `_NET_WM_DESKTOP` ClientMessage to the root.
-
-#### `win:get_desktop() -> integer | "all" | nil`
-
-Reads `_NET_WM_DESKTOP`. Returns the 0-based integer index, the string `"all"`
-for `0xFFFFFFFF`, or `nil` if the window handle is invalid or the property is
-missing/unreadable (for example before the WM sets it).
-
-#### `win:raise()`
-
-Raises the window with `XRaiseWindow` and marks stacking data dirty. No return.
-
-#### `win:lower()`
-
-Lowers the window with `XLowerWindow` and marks stacking data dirty. No return. `raise()` and `lower()`
-act on the top-level window, so they also work when a window manager has put the window in a frame.
-
-#### `win:set_keep_below(on)`
-
-Turns the `keep_below` option on or off (see `window.create`). Turning it on lowers the window now.
-
-#### `win:grab_input() -> boolean` / `win:ungrab_input()`
-
-Grabs the keyboard and the pointer for this window, so no other client sees keys or clicks until
-`ungrab_input`. Returns `false` if the window is not viewable yet or another client holds a grab (a WM
-menu, say): try again on the next `update`.
-
-#### `win:focus()`
-
-Requests keyboard focus via `XSetInputFocus`. No return. If the window is not
-viewable yet (not mapped), the request is remembered and applied when `MapNotify`
-arrives, avoiding an X `BadMatch`.
+| Method | Meaning |
+| --- | --- |
+| `win:set_input_enabled(bool)` / `win:is_input_enabled()` | `false` lets all clicks pass through. |
+| `win:set_click_through(bool)` | The opposite of `set_input_enabled`. |
+| `win:set_input_rects(rects?) -> boolean` | Accept input only inside `{ x, y, w, h }` or a list of them (`width`/`height` also work). `nil` restores the whole window; an empty list makes it click-through. |
+| `win:clear_input_rects() -> boolean` | Accept input everywhere again. |
+| `win:set_cursor(shape_or_nil)` | A name from [Cursor shape names](#cursor-shape-names), `"none"`/`"hidden"` to hide it, `nil` for the arrow. |
 
 ### State queries
 
 #### `win:is_focused() -> boolean`
 
-`true` if the window currently has X input focus (tracked through FocusIn/FocusOut
-events).
+`true` while the window has the keyboard.
 
 #### `win:is_hovered() -> boolean`
 
-`true` while the pointer is inside the window (tracked through
-EnterNotify/LeaveNotify; cleared on unmap). Independent of focus.
-
-#### `win:is_covered() -> boolean`
-
-`true` if another mapped top-level window occludes any part of this window.
-
-#### `win:get_occluding_rects() -> { {x, y, w, h}, ... }`
-
-Returns occlusion rectangles relative to this window's top-left in pixels. Each
-entry has `x`, `y`, `w`, `h` integers. For an invalid handle, returns an empty
-table. The list is refreshed when window stacking/geometry changes.
+`true` while the pointer is inside the window.
 
 ### Per-window mouse input
 
@@ -663,8 +488,8 @@ outside `0..1` while leaving/dragging).
 
 #### `win:get_mouse_wheel() -> integer`
 
-Accumulated wheel delta for the frame: X11 button 4 adds `+1`, button 5 adds
-`-1`. Reset after `update()`. Returns `0` for invalid windows.
+Wheel notches this frame: scrolling up adds `+1`, down `-1`. Touchpad scrolling
+is collected into whole notches. Reset after `update()`. Returns `0` for invalid windows.
 
 ### Per-window keyboard and text input
 
@@ -679,13 +504,11 @@ Edge state cleared after `update()`.
 
 #### `win:is_key_released(key) -> boolean`
 
-`true` on the frame the key was released (auto-repeat fake releases are
-filtered out). Edge state cleared after `update()`.
+`true` on the frame the key was released. Edge state cleared after `update()`.
 
 #### `win:is_key_repeated(key) -> boolean`
 
-`true` on frames where X11 auto-repeat sent repeated KeyPress events for the
-key. Edge state cleared after `update()`. This is what makes held Backspace,
+`true` on frames where a held key repeated, at the compositor's repeat rate. Edge state cleared after `update()`. This is what makes held Backspace,
 Delete, Left, Right, etc. usable in editors; printable repeats also appear in
 `get_text()`.
 
@@ -693,23 +516,22 @@ Delete, Left, Right, etc. usable in editors; printable repeats also appear in
 
 UTF-8 text typed into the window during this frame. Empty string when nothing
 was typed or handle is invalid. Control keys (bytes below `0x20` and `0x7f`) are
-not appended; key events with Ctrl/Alt/Super held are skipped for text. Uses XIM
-`Xutf8LookupString` when available, otherwise Latin-1 `XLookupString`. Cleared
-after `update()`.
+not appended; key events with Ctrl/Alt/Super held are skipped for text. Dead keys
+and compose sequences follow your locale. Input methods (IME) are not supported.
+Cleared after `update()`.
 
 #### `win:has_mod(mod1, mod2, ...) -> boolean`
 
 Returns `true` when **all** named modifiers are currently held. No arguments
 returns `false`. Unknown modifier names log an error and return `false`.
-Modifier reading combines live X server pointer state (`XQueryPointer`) with
-synthetic `keys_down`, so it also works for keys held before focus. Accepted
+Modifiers are only known while the window has the keyboard. Accepted
 names are case-insensitive; see [Modifier names](#modifier-names-for-has_mod).
 
 ---
 
 ## `monitor` module
 
-Monitor coordinates are root/screen pixels; sizes are pixels; `mm_w`/`mm_h` are
+Positions and sizes are logical units in the compositor's layout; `mm_w`/`mm_h` are
 physical millimeter dimensions.
 
 ### `monitor.get_all() -> { monitor, ... }`
@@ -719,18 +541,19 @@ Returns an array of monitor tables. Each table has:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `id` | integer | 1-based monitor index (same order as returned array). |
-| `x`, `y` | integer | Top-left in root coordinates. |
-| `w`, `h` | integer | Size in pixels. |
+| `x`, `y` | integer | Top-left in the compositor's layout. |
+| `w`, `h` | integer | Logical size. |
+| `scale` | integer | The output's integer scale; see `win:get_scale()` for fractional ones. |
+| `description` | string | Human-readable description. |
 | `mm_w`, `mm_h` | integer | Physical size in millimeters. |
-| `primary` | boolean | Whether this is the primary monitor. |
+| `primary` | boolean | The first monitor announced; Wayland has no primary one. |
 | `name` | string | Output/connector name (e.g. `"HDMI-2"`). |
 
 Returns an empty table if no monitors are reported.
 
 ### `monitor.get_primary() -> monitor_table | nil`
 
-Returns the monitor with `primary = true`, or the first monitor if none is
-flagged, or `nil` when there are no monitors.
+The first monitor the compositor announced, or `nil` when there is none.
 
 ---
 
@@ -743,7 +566,6 @@ Button names are `"left"`, `"middle"`, `"right"`; default `"left"`.
 | Function | Returns | Meaning |
 | --- | --- | --- |
 | `mouse.get_pos()` | `x, y` | Last pointer position in the focused/active window's local pixels, or `0, 0`. |
-| `mouse.get_global_pos()` | `x, y` | Live root/screen pointer position via `XQueryPointer`, or `0, 0` if unavailable. |
 | `mouse.is_down(btn?)` | boolean | Button currently held. |
 | `mouse.is_pressed(btn?)` | boolean | Button pressed this frame. |
 | `mouse.is_released(btn?)` | boolean | Button released this frame. |
@@ -775,78 +597,86 @@ that specific side.
 
 ## `clipboard` module
 
-__NOTE:__ This module only support text for now...
+__NOTE:__ This module only supports text for now...
+
+Uses `ext-data-control` when the compositor has it, which works without keyboard
+focus. Otherwise the usual Wayland rule applies: you can only read or set the
+clipboard while one of your windows has the keyboard.
 
 ### `clipboard.get() -> string`
 
-Reads the X11 clipboard as a string. Returns an empty string if there is no text
-or the clipboard is unavailable.
+The clipboard text, or an empty string.
 
 ### `clipboard.set(text)`
 
-Sets the X11 clipboard to `text` (required string). No return.
+Sets the clipboard. It lasts while the script runs, unless a clipboard manager takes
+it over.
 
 ---
 
 ## `workspace` module
 
-EWMH workspace/desktop observation and switching. All functions require an X11
-display; if none is available, `workspace.state()` returns an empty table and
-switch operations do nothing.
+Uses `ext-workspace-v1`. Indices are 0-based.
 
-### `workspace.state() -> table`
+### `workspace.state(monitor_name?) -> table`
 
-Reads and returns a fresh snapshot table of the current EWMH state. Fields
-(with aliases):
+With a monitor name, only that monitor's workspaces.
 
-| Field | Alias | Type | Meaning |
-| --- | --- | --- | --- |
-| `number` | `count`, `number_of_desktops` | integer | `_NET_NUMBER_OF_DESKTOPS`, falling back to number of names if absent. |
-| `current` | `current_desktop` | integer | `_NET_CURRENT_DESKTOP` (0-based, default `0`). |
-| `active` | `active_window` | integer | `_NET_ACTIVE_WINDOW` XID (default `0`). |
-| `names` | `desktop_names` | `{ string, ... }` | `_NET_DESKTOP_NAMES` entries (NUL-separated UTF-8 from X), 1-based array. `names` and `desktop_names` point to the same table. |
-| `client_list` | — | `{ xid, ... }` | `_NET_CLIENT_LIST` window IDs, 1-based array. |
-| `stacking` | `client_list_stacking` | `{ xid, ... }` | `_NET_CLIENT_LIST_STACKING` window IDs; both keys point to the same table, 1-based. |
-| `clients` | — | `{ { window = xid, desktop = n\|"all"\|nil }, ... }` | Union of `client_list` and `stacking` (order preserved, duplicates removed), each with its `_NET_WM_DESKTOP` value. |
-| `client_desktops` | — | map `[xid] = n\|"all"\|nil` | Same per-client desktop values keyed by window XID. |
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `supported` | boolean | `false` if the compositor has no `ext-workspace`. |
+| `number`, `count` | integer | How many workspaces. |
+| `current` | integer or `nil` | Index of the first active one. |
+| `names` | `{ string, ... }` | Their names, 1-based array. |
+| `workspaces` | array | `{ index, name, monitor, active, urgent, hidden }` for each. |
 
-Desktop values:
+Each monitor usually has its own active workspace, so bars should pass their monitor
+name.
 
-- Integer `0..N-1` for a specific desktop.
-- `"all"` when `_NET_WM_DESKTOP` is `0xFFFFFFFF` (sticky/all desktops).
-- `nil` if the client property is missing/unreadable (in `clients` it is the
-  absent `desktop` field value; in `client_desktops` the key maps to `nil`).
+### `workspace.switch(index | name, monitor_name?) -> boolean`
 
-Calling `workspace.state()` also ensures the engine selects `PropertyChangeMask`
-on the root window and refreshes its watches on foreign clients. When
-`on_workspace_changed` is not defined, the main loop skips workspace poll
-processing and refreshes.
-
-### `workspace.switch(index)` / `workspace.set_current(index)`
-
-Sends an EWMH `_NET_CURRENT_DESKTOP` ClientMessage to the root window to switch
-to the 0-based desktop `index`. No return.
-
-- `index` must be an integer in `0..0xFFFFFFFE`; out-of-range logs an error and
-  does nothing.
-- Does not update `workspace.state()` directly; the WM's property update triggers
-  the normal change/callback path.
-- Only works with a live X display and a WM supporting EWMH desktop switching.
+Also `workspace.set_current`. Asks the compositor to activate that workspace; `index`
+counts within `monitor_name` when given. Returns `false` if there is no such workspace.
 
 ### `on_workspace_changed(state)` callback
 
-When this global function exists, the engine:
+Define this global to be told about changes; `state` is `workspace.state()`. A redraw
+follows.
 
-- Selects `PropertyChangeMask` on the root window and on top-level clients in
-  `_NET_CLIENT_LIST` / `_NET_CLIENT_LIST_STACKING`.
-- Listens for changes to `_NET_NUMBER_OF_DESKTOPS`, `_NET_CURRENT_DESKTOP`,
-  `_NET_DESKTOP_NAMES`, `_NET_CLIENT_LIST`, `_NET_CLIENT_LIST_STACKING`,
-  `_NET_ACTIVE_WINDOW` on root and `_NET_WM_DESKTOP` on clients.
-- Coalesces changes and calls `on_workspace_changed(workspace.state())` once per
-  main-loop iteration when dirty.
-- Forces a redraw after the callback.
-- If the callback errors, logs the error and shows it through the error banner;
-  the loop continues.
+---
+
+## `session` module
+
+Locks the session with `ext-session-lock-v1`.
+
+| Function | Returns | Meaning |
+| --- | --- | --- |
+| `session.lock()` | boolean | Ask for the lock. `false` if the compositor cannot lock. |
+| `session.unlock()` | boolean | Unlock and close the lock windows. `false` if not locked. |
+| `session.is_locked()` | boolean | `true` from `lock()` on; `false` again if the compositor refuses. |
+| `session.state()` | string | `"unlocked"`, `"locking"`, `"locked"`. |
+
+After `lock()`, give **every** monitor a window with
+`window.create({ layer = "lock", monitor = m.name })`, and do it again from
+`on_monitors_changed`. A lock window always fills its monitor. Check the password with
+[`require("pam")`](#requirepam), then call `session.unlock()`.
+
+**The session stays locked if the script exits or crashes**, showing a blank screen.
+Test a lock screen only where you can switch to a TTY. See
+[`example/lock.lua`](example/lock.lua).
+
+---
+
+## `idle` module
+
+| Function | Returns | Meaning |
+| --- | --- | --- |
+| `idle.watch(seconds, on_idle, on_resume?)` | id or `nil` | Call `on_idle()` after that long without input, `on_resume()` when input returns. `nil` if unsupported. |
+| `idle.unwatch(id)` | boolean | Remove a watch. |
+| `idle.is_idle(id?)` | boolean | Whether that watch, or any, is idle. |
+| `idle.set_inhibit(on)` | boolean | Keep the session awake while any of your windows is shown. `false` if unsupported. |
+
+An inhibitor lives on a window, so at least one has to be visible.
 
 ---
 
@@ -1448,8 +1278,8 @@ Applies the input currently reported by window `win`:
 
 - Appends typed text from `win:get_text()` using `insert`.
 - Backspace, Delete, Left, Right are processed when `win:is_key_pressed(key)`
-  **or** `win:is_key_repeated(key)` is true (so holding them repeats at the X11
-  key-repeat rate).
+  **or** `win:is_key_repeated(key)` is true (so holding them repeats at the
+  compositor's key-repeat rate).
 - Home, End are processed on initial press.
 - Enter inserts `\n` when `multiline` is true.
 - Returns `true` if the text changed (typing, backspace, delete, multiline
@@ -1608,13 +1438,12 @@ accept a string parsed by `parse_keysym`:
 2. Single ASCII letters: `"A"`–`"Z"` are converted to their lowercase keysym for
    matching (so `is_key_pressed("A")` matches the `a` key; use `has_mod("shift")`
    to require Shift).
-3. Anything else: passed to X11 `XStringToKeysym(name)`; if X11 knows the name,
-   that keysym is used, otherwise it is `NoSymbol` and key queries return
-   `false`. Examples of X11 keysym names include `"BackSpace"`, `"Page_Up"`,
+3. Anything else: looked up as an xkb keysym name (exact, then ignoring case).
+   Unknown names make key queries return `false`. Examples include `"BackSpace"`, `"Page_Up"`,
    `"F12"`, `"Delete"`, `"Home"`, `"End"`, etc.
 
-Keypad keys with NumLock off are normalized to their numeric/navigation keysym
-so a physical keypad key behaves the same whether NumLock is on or off.
+Keypad digit and decimal keys report `kp0`-`kp9` / `kp_decimal` whether NumLock is
+on or off.
 
 Bare modifier names (`shift`, `ctrl`, `control`, `alt`, `meta`, `super`, `win`,
 `windows`, `cmd`, `command`) match either the left or right key of the pair in
@@ -1625,7 +1454,9 @@ Bare modifier names (`shift`, `ctrl`, `control`, `alt`, `meta`, `super`, `win`,
 ## Cursor shape names
 
 Accepted by `win:set_cursor(name)` (case-insensitive). Unknown names log an
-error and leave the current cursor unchanged. `nil` / `""` resets to default.
+error and leave the current cursor unchanged. `nil` / `""` resets to default,
+`none` / `hidden` hides the pointer. The compositor provides the images, so some of
+these names share a shape.
 
 - Default/arrow: `default`, `arrow`, `left_ptr`, `normal`
 - Pointer/hand: `pointer`, `hand`, `hand2`, `link`
@@ -1656,45 +1487,19 @@ error and leave the current cursor unchanged. `nil` / `""` resets to default.
 
 Used by `win:has_mod(...)` (case-insensitive; all named modifiers must be held):
 
-| Modifier names | X11 mask |
+| Modifier names | xkb modifier |
 | --- | --- |
-| `shift` | `ShiftMask` |
-| `ctrl`, `control` | `ControlMask` |
-| `alt`, `mod1` | `Mod1Mask` |
-| `super`, `meta`, `win`, `windows`, `cmd`, `command`, `mod4` | `Mod4Mask` |
-| `altgr`, `mod5` | `Mod5Mask` |
-| `caps`, `capslock`, `lock` | `LockMask` |
-| `num`, `numlock`, `mod2` | `Mod2Mask` |
-| `mod3` | `Mod3Mask` |
+| `shift` | `Shift` |
+| `ctrl`, `control` | `Control` |
+| `alt`, `mod1` | `Mod1` |
+| `super`, `meta`, `win`, `windows`, `cmd`, `command`, `mod4` | `Mod4` |
+| `altgr`, `mod5` | `Mod5` |
+| `caps`, `capslock`, `lock` | `Lock` |
+| `num`, `numlock`, `mod2` | `Mod2` |
+| `mod3` | `Mod3` |
 
 Unknown modifier names log an error and return `false`. Calling `has_mod()` with
 no names returns `false`.
-
----
-
-## EWMH window types
-
-Accepted by `window.create({ ewmh_type = ... })` and
-`win:set_ewmh_type(...)` (exact lowercase names):
-
-- `desktop`
-- `dock`
-- `toolbar`
-- `menu`
-- `utility`
-- `splash`
-- `dialog`
-- `dropdown_menu`
-- `popup_menu`
-- `tooltip`
-- `notification`
-- `combo`
-- `dnd`
-- `normal`
-
-`window.create` accepts one string or an array of strings. `win:set_ewmh_type`
-accepts one or more string arguments. Unknown names log an error and are
-ignored; valid names are OR-combined into `_NET_WM_WINDOW_TYPE`.
 
 ---
 
@@ -1906,24 +1711,10 @@ whether the library was found).
   signals; `fn(info)` receives `{ path, interface, member, sender, args }`.
 - `bus:poll() -> count | nil, "disconnected" | "closed"`: non-blocking dispatch.
 
-### `require("xss")`
-
-X11 idle time via MIT-SCREEN-SAVER (`libXss`) through FFI, on its own X
-connection; `xss.available()` reports whether it works.
-
-- `xss.idle() -> number | nil`: seconds since last keyboard/mouse input.
-- `xss.idle_ms() -> integer | nil`, `xss.now() -> number` (monotonic seconds).
-- `xss.reset()`: reset the screensaver/DPMS timers.
-- `xss.suspend(on)`: ask the X server not to blank while this client is connected.
-- `xss.watch({ after = 300, poll = 1, on_idle = fn, on_active = fn }) -> watcher`:
-  callbacks receive idle seconds; call `watcher:stop()` to remove.
-- `xss.update()`: drives watchers and re-arms `window.wake_in`; call from
-  `update(dt)`. `xss.close()` closes the X connection.
-
 ### `require("idle_inhibit")`
 
-Serves `org.freedesktop.ScreenSaver` on the session bus and suspends X
-screensaver/DPMS while inhibitors are held. Built on `dbus` and `xss`.
+Serves `org.freedesktop.ScreenSaver` on the session bus and inhibits idle (through
+`idle.set_inhibit`) while inhibitors are held. Built on `dbus`.
 
 - `idle_inhibit.start({ poll = 0.25, keepalive = 30, on_change = fn, on_lock = fn }) -> boolean | false, err`:
   `on_lock()` runs when a client calls `org.freedesktop.ScreenSaver.Lock` (or `SetActive(true)`), which is

@@ -92,20 +92,19 @@ local function create_popup_views()
     state.views = {}
     for _, monitor_info in ipairs(monitor.get_all()) do
         local popup_window = window.create({
-            x = monitor_info.x,
-            y = monitor_info.y,
-            w = monitor_info.w,
-            h = monitor_info.h,
-            title = "popup " .. (monitor_info.name or monitor_info.id),
-            wm_class = { "popup", "Rikka" },
-            ewmh_type = "dialog",
-            sticky = true,
-            state = { "fullscreen", "above", "sticky", "skip_taskbar", "skip_pager" },
+            monitor = monitor_info.name,
+            layer = "overlay",
+            fullscreen = true,
+            keyboard = "exclusive",
             coords = "pixels",
+            namespace = "rikka-popup",
         })
         if popup_window then
             popup_window:set_cursor("default")
-            state.views[#state.views + 1] = { win = popup_window, hit_regions = {} }
+            state.views[#state.views + 1] = {
+                win = popup_window, hit_regions = {},
+                monitor = monitor_info.name, monitor_x = monitor_info.x, monitor_y = monitor_info.y,
+            }
         end
     end
 end
@@ -125,8 +124,6 @@ function M.open()
     else
         for _, view in ipairs(state.views) do view.win:show() end
     end
-    for _, view in ipairs(state.views) do view.win:raise() end
-    if state.views[1] then state.views[1].win:focus() end
     window.request_redraw()
 end
 

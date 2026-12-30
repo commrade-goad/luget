@@ -17,6 +17,7 @@ local M = {}
 local COLOR_INK = scene.COLOR_INK
 local COLOR_SOFT = scene.COLOR_SOFT
 local COLOR_FAINT = scene.COLOR_FAINT
+local COLOR_URGENT = "#b3261e"
 local COLOR_TRACK = scene.COLOR_TRACK
 local COLOR_WHITE = scene.COLOR_WHITE
 local COLOR_HIT_SURFACE = scene.COLOR_HIT_SURFACE
@@ -88,7 +89,6 @@ shared_widgets_state = shared_widgets_state or {
     active_drag_region = nil,
     active_drag_window = nil,
     hover_ease_by_id = {},
-    workspaces = {},
     brightness_ratio = nil,
     media_position_in_seconds = nil,
     album_art_cache_by_url = {},
@@ -155,7 +155,7 @@ end
 
 local function window_point_to_screen_point(view, local_x, local_y)
     local window_x, window_y = view.win:get_pos()
-    return math.floor(window_x + local_x), math.floor(window_y + local_y)
+    return math.floor((view.monitor_x or 0) + window_x + local_x), math.floor((view.monitor_y or 0) + window_y + local_y)
 end
 
 -- ============================================================
@@ -209,25 +209,8 @@ local function toggle_awake_inhibitor()
     request_redraw()
 end
 
-function M.on_workspace_changed(workspace_snapshot)
-    local workspace_entries = {}
-    local desktop_count = workspace_snapshot.number or 0
-    for desktop_number = 1, desktop_count do
-        local desktop_index = desktop_number - 1
-        local window_count = 0
-        for _, client_info in ipairs(workspace_snapshot.clients or {}) do
-            if client_info.desktop == desktop_index then window_count = window_count + 1 end
-        end
-        local desktop_name = (workspace_snapshot.names and workspace_snapshot.names[desktop_number])
-            or tostring(desktop_number)
-        workspace_entries[#workspace_entries + 1] = {
-            index = desktop_index,
-            name = desktop_name,
-            is_active = workspace_snapshot.current == desktop_index,
-            window_count = window_count,
-        }
-    end
-    state.workspaces = workspace_entries
+function M.on_workspace_changed()
+    request_redraw()
 end
 
 local function load_album_art_image(art_url)
@@ -318,16 +301,17 @@ local function draw_top_bar_row(frame, should_show_workspaces)
     local extra_gap_before_awake = scene.round_to_nearest_pixel(WORKSPACE_TO_AWAKE_EXTRA_GAP_AT_REFERENCE * ui_scale)
 
     local pill_descriptors = {}
-    local workspace_list = should_show_workspaces and state.workspaces or {}
+    local monitor_name = current_view.monitor
+    local workspace_list = should_show_workspaces and workspace.state(monitor_name).workspaces or {}
     for _, workspace_entry in ipairs(workspace_list) do
-        local text_color = workspace_entry.is_active and COLOR_WHITE
-            or (workspace_entry.window_count > 0 and COLOR_SOFT or COLOR_FAINT)
+        local text_color = workspace_entry.active and COLOR_WHITE
+            or (workspace_entry.urgent and COLOR_URGENT or COLOR_SOFT)
         pill_descriptors[#pill_descriptors + 1] = {
             id = "ws-" .. tostring(workspace_entry.index),
             label = workspace_entry.name,
-            is_dark = workspace_entry.is_active,
+            is_dark = workspace_entry.active,
             text_color = text_color,
-            on_click = function() workspace.switch(workspace_entry.index) end,
+            on_click = function() workspace.switch(workspace_entry.index, monitor_name) end,
         }
     end
 

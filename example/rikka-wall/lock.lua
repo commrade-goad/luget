@@ -1,5 +1,5 @@
 -- Lock screen sharing the wallpaper scene and non-workspace widgets with a centered password box.
--- Uses PAM (common-auth / common-account on Debian). Keeps the password in a zeroable FFI char[?]
+-- Uses ext-session-lock and PAM (common-auth / common-account on Debian, else "login"). Keeps the password in a zeroable FFI char[?]
 -- buffer instead of a Lua string (or textbox) so bytes can be wiped immediately after use.
 --
 --   dbus-send --session --type=method_call --dest=org.rikka.Lock /org/rikka/Lock org.rikka.Lock.Lock
@@ -15,15 +15,16 @@ local widgets = require("widgets")
 local is_dbus_available, dbus_module = pcall(require, "dbus")
 local is_logind_available, logind_module = pcall(require, "logind")
 
-local PAM_AUTH_SERVICE = "common-auth"
-local PAM_ACCOUNT_SERVICE = "common-account"
+-- A service with no file falls through to "other", which refuses every password.
+local has_common_auth = io.open("/etc/pam.d/common-auth") ~= nil
+local PAM_AUTH_SERVICE = has_common_auth and "common-auth" or "login"
+local PAM_ACCOUNT_SERVICE = has_common_auth and "common-account" or nil
 local LOCK_DBUS_NAME = "org.rikka.Lock"
 local LOCK_DBUS_PATH = "/org/rikka/Lock"
 local LOCK_DBUS_INTERFACE = "org.rikka.Lock"
 
 local MAXIMUM_PASSWORD_BYTES = 255
 local ERROR_DISPLAY_SECONDS = 3.0
-local STACK_RAISE_INTERVAL_IN_SECONDS = 1.0
 local SLEEP_LOCK_RELEASE_DELAY_IN_SECONDS = 0.5
 
 local COLOR_ERROR = "#b3261e"
@@ -45,13 +46,11 @@ local PASSWORD_ERROR_FONT_SIZE_AT_REFERENCE = 18
 lock_screen_state = lock_screen_state or {
     views = {},
     is_locked = false,
-    is_input_grabbed = false,
     password_buffer = ffi.new("char[?]", MAXIMUM_PASSWORD_BYTES + 1),
     password_byte_length = 0,
     is_checking_password = false,
     error_message = "",
     error_message_expire_time = 0,
-    next_stack_raise_time = 0,
     popup_controller = nil,
     dbus_connection = nil,
     has_started_logind = false,
@@ -108,12 +107,9 @@ end
 local function unlock_session()
     state.is_locked = false
     wipe_password_buffer()
-    for _, view in ipairs(state.views) do
-        view.win:ungrab_input()
-        view.win:destroy()
-    end
+    session.unlock()
+    for _, view in ipairs(state.views) do view.win:destroy() end
     state.views = {}
-    state.is_input_grabbed = false
     state.is_checking_password = false
     state.error_message = ""
     widgets.reset()
@@ -251,40 +247,24 @@ function M.render()
 end
 
 -- ============================================================
--- Lock windows, input grabbing, and event handling
+-- Lock windows and event handling
 -- ============================================================
 
 local function create_lock_views()
-    for _, view in ipairs(state.views) do
-        view.win:ungrab_input()
-        view.win:destroy()
-    end
+    for _, view in ipairs(state.views) do view.win:destroy() end
     state.views = {}
-    state.is_input_grabbed = false
 
     for _, monitor_info in ipairs(monitor.get_all()) do
         local lock_window = window.create({
-            x = monitor_info.x,
-            y = monitor_info.y,
-            w = monitor_info.w,
-            h = monitor_info.h,
-            title = "lock " .. (monitor_info.name or monitor_info.id),
-            wm_class = { "lock", "Rikka" },
-            override_redirect = true,
+            monitor = monitor_info.name,
+            layer = "lock",
             coords = "pixels",
         })
         if lock_window then
             lock_window:set_cursor("default")
-            state.views[#state.views + 1] = { win = lock_window, hit_regions = {} }
+            state.views[#state.views + 1] = { win = lock_window, hit_regions = {}, monitor = monitor_info.name }
         end
     end
-end
-
-local function attempt_input_grab()
-    local primary_view = state.views[1]
-    if not primary_view then return end
-    primary_view.win:focus()
-    state.is_input_grabbed = primary_view.win:grab_input()
 end
 
 function M.lock()
@@ -292,24 +272,23 @@ function M.lock()
     if state.popup_controller and state.popup_controller.is_open() then
         state.popup_controller.close()
     end
+    if not session.lock() then
+        io.stderr:write("lock: this compositor cannot lock the session\n")
+        return
+    end
 
     state.is_locked = true
     state.is_checking_password = false
     state.error_message = ""
-    state.next_stack_raise_time = 0
     wipe_password_buffer()
     widgets.show()
     create_lock_views()
-    for _, view in ipairs(state.views) do view.win:raise() end
-    attempt_input_grab()
     window.request_redraw()
 end
 
 function M.on_monitors_changed()
     if not state.is_locked then return end
     create_lock_views()
-    for _, view in ipairs(state.views) do view.win:raise() end
-    attempt_input_grab()
 end
 
 function M.update_logind()
@@ -331,12 +310,12 @@ function M.update(delta_time_in_seconds)
     M.update_logind()
     if not state.is_locked then return end
 
-    local current_time = window.get_time()
-    if current_time >= state.next_stack_raise_time then
-        state.next_stack_raise_time = current_time + STACK_RAISE_INTERVAL_IN_SECONDS
-        for _, view in ipairs(state.views) do view.win:raise() end
-        if not state.is_input_grabbed then attempt_input_grab() end
+    -- The compositor refused the lock or took it away: there is nothing left to type into.
+    if not session.is_locked() then
+        unlock_session()
+        return
     end
+    local current_time = window.get_time()
 
     local did_password_change = false
     for _, view in ipairs(state.views) do

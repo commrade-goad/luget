@@ -54,6 +54,7 @@ CWindow :: struct {
     want_w, want_h: s32;     // 0 stretches between two anchored edges
     width, height:  s64;     // what the compositor gave it
     layer:          u32;
+    is_lock:        bool;  // A session lock surface; layer and anchors do not apply.
     anchors:        u32;
     margins:        Margins;
     exclusive:      s32;
@@ -101,7 +102,11 @@ window_for_surface :: (wl: *wl_surface) -> *CWindow {
 window_map :: (win: *CWindow) -> bool {
     if win.surface || win.quit || win.hidden  return true;
     if win.parent  return surface_create_popup(win, ifx win.popup.grab then g_input_serial else 0);
-    if !surface_create_layer(win)  return false;
+    if win.is_lock {
+        if !surface_create_lock(win)  return false;
+    } else if !surface_create_layer(win) {
+        return false;
+    }
     window_apply_input_region(win);
     idle_apply_inhibitor(win);
     return true;
@@ -219,6 +224,14 @@ windows_reap :: () {
                 continue;
             }
             win.closed_on = output_id;
+        }
+        // Lock surfaces get no `closed`; they just lose their monitor. The script makes new ones.
+        if win.is_lock {
+            if win.surface && !output_by_id(win.surface.output_id) {
+                window_unmap(win);
+                win.quit = true;
+            }
+            continue;
         }
         if !win.surface && !win.hidden && !win.parent && !output_by_id(win.closed_on) {
             if window_map(win)  win.closed_on = 0;
@@ -621,7 +634,9 @@ create_layer_window :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, monito
         ok = window_common_options(L, opts_idx, win);
 
         layer_name := opt_table_string(L, opts_idx, "layer", "");
-        if layer_name {
+        if layer_name == "lock" {
+            win.is_lock = true;
+        } else if layer_name {
             layer, layer_ok := parse_layer(layer_name);
             win.layer = layer;
             ok &&= layer_ok;
@@ -680,6 +695,7 @@ create_layer_window :: (L: *Lua.lua_State, opts_idx: s32, has_opts: bool, monito
     win.namespace    = copy_string(namespace);
     win.monitor_name = copy_string(monitor_name);
 
+    if win.is_lock  win.want_w, win.want_h = 0, 0;
     win.width, win.height = win.want_w, win.want_h;
     output := output_by_name(monitor_name);
     if !output && app.outputs.count  output = app.outputs[0];
@@ -1582,4 +1598,5 @@ window_bindings_register :: (L: *Lua.lua_State) {
 
     workspace_bindings_register(L);
     idle_bindings_register(L);
+    session_bindings_register(L);
 }

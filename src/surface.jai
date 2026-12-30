@@ -5,6 +5,7 @@ Surface :: struct {
     layer:    *zwlr_layer_surface_v1;
     xdg:      *xdg_surface;
     popup:    *xdg_popup;
+    lock:     *ext_session_lock_surface_v1;
     viewport: *wp_viewport;
     fraction: *wp_fractional_scale_v1;
     callback: *wl_callback;  // Set while the compositor owes us a frame.
@@ -43,6 +44,26 @@ surface_create_layer :: (win: *CWindow) -> bool {
     win.surface = surface;
     surface_apply_layer_state(win);
     wl_surface_commit(surface.wl);  // Asks for the first configure.
+    return true;
+}
+
+// No first commit: a lock surface may only ever be committed with a buffer of the configured size.
+surface_create_lock :: (win: *CWindow) -> bool {
+    output := output_by_name(win.monitor_name);
+    if !output && !win.monitor_name && app.outputs.count  output = app.outputs[0];
+    if !g_lock || !output  return false;
+    // A second one on the same output is a protocol error, which would end the connection.
+    for g_windows  if it && it != win && it.surface && it.surface.lock && it.surface.output_id == output.id {
+        log_error("monitor % already has a lock window\n", output.name);
+        return false;
+    }
+
+    surface := surface_new(win);
+    surface.scale     = xx output.scale;
+    surface.output_id = output.id;
+    surface.lock = ext_session_lock_v1_get_lock_surface(g_lock, surface.wl, output.wl);
+    ext_session_lock_surface_v1_add_listener(surface.lock, *lock_surface_listener, win);
+    win.surface = surface;
     return true;
 }
 
@@ -132,6 +153,7 @@ surface_destroy :: (win: *CWindow) {
     if surface.popup     xdg_popup_destroy(surface.popup);
     if surface.xdg       xdg_surface_destroy(surface.xdg);
     if surface.layer     zwlr_layer_surface_v1_destroy(surface.layer);
+    if surface.lock      ext_session_lock_surface_v1_destroy(surface.lock);
     wl_surface_destroy(surface.wl);
     free(surface);
 }
@@ -196,6 +218,7 @@ fraction_listener:     wp_fractional_scale_v1_listener;
 frame_listener:        wl_callback_listener;
 xdg_surface_listener_: xdg_surface_listener;
 popup_listener:        xdg_popup_listener;
+lock_surface_listener: ext_session_lock_surface_v1_listener;
 
 surface_new :: (win: *CWindow) -> *Surface {
     surface := New(Surface);
@@ -226,6 +249,16 @@ surface_listeners_init :: () {
     };
     layer_listener.closed = (data: *void, layer: *zwlr_layer_surface_v1) #c_call {
         (cast(*CWindow) data).surface.closed = true;
+    };
+    lock_surface_listener.configure = (data: *void, lock: *ext_session_lock_surface_v1, serial: u32, width: u32, height: u32) #c_call {
+        push_context {
+            win := cast(*CWindow) data;
+            ext_session_lock_surface_v1_ack_configure(lock, serial);
+            win.surface.width  = xx width;
+            win.surface.height = xx height;
+            win.surface.configured = true;
+            window_damaged(win);
+        }
     };
     xdg_surface_listener_.configure = (data: *void, xdg: *xdg_surface, serial: u32) #c_call {
         push_context {

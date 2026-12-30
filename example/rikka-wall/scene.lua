@@ -33,8 +33,8 @@ local TRAY_ICON_SIZE_AT_REFERENCE = 28
 local CLOCK_FONT_SIZE_AT_REFERENCE = 300
 local DATE_FONT_SIZE_AT_REFERENCE = 54
 local BATTERY_FONT_SIZE_AT_REFERENCE = 24
-local CLOCK_TO_DATE_GAP_AT_REFERENCE = 18
-local DATE_TO_BATTERY_GAP_AT_REFERENCE = 6
+local CLOCK_TO_DATE_GAP_AT_REFERENCE = 40
+local DATE_TO_BATTERY_GAP_AT_REFERENCE = 4
 
 scene_resource_state = scene_resource_state or {
     loaded_fonts_by_key = {},
@@ -143,7 +143,7 @@ function M.compute_frame(target_window)
 
     local tray_row_y = top_edge_margin + top_bar_height + M.round_to_nearest_pixel(TOP_BAR_TO_TRAY_GAP_AT_REFERENCE * ui_scale_factor)
     local tray_icon_size = M.round_to_nearest_pixel(TRAY_ICON_SIZE_AT_REFERENCE * ui_scale_factor)
-    local clock_top_y = tray_row_y
+    local clock_top_y = tray_row_y + tray_icon_size + 50
 
     return {
         window_width_in_pixels = window_width_in_pixels,

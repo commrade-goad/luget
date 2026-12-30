@@ -9,7 +9,7 @@ local popup = require("popup")
 local scene = require("scene")
 local widgets = require("widgets")
 
-local WALLPAPER_TARGET_FPS = 30
+local WALLPAPER_TARGET_FPS = 60
 local MINUTE_WAKE_SLACK_IN_SECONDS = 0.05
 
 wallpaper_state = wallpaper_state or {
@@ -24,23 +24,16 @@ local function create_wallpaper_views()
     state.views = {}
     for _, monitor_info in ipairs(monitor.get_all()) do
         local wallpaper_window = window.create({
-            x = monitor_info.x,
-            y = monitor_info.y,
-            w = monitor_info.w,
-            h = monitor_info.h,
-            title = "wallpaper " .. (monitor_info.name or monitor_info.id),
-            ewmh_type = "desktop",
-            sticky = true,
+            monitor = monitor_info.name,
+            layer = "background",
+            fullscreen = true,
+            keyboard = "none",
             click_through = true,
-            wm_input = false,
             coords = "pixels",
+            namespace = "rikka-wallpaper",
             fps = WALLPAPER_TARGET_FPS,
-            override_redirect = true,
-            keep_below = true,
         })
         if wallpaper_window then
-            wallpaper_window:set_wm_class("wallpaper", "LuGetWP")
-            wallpaper_window:lower()
             state.views[#state.views + 1] = { win = wallpaper_window }
         end
     end
@@ -67,7 +60,6 @@ function init()
     widgets.init()
     popup.start()
     lock.start({ popup_controller = popup })
-    widgets.on_workspace_changed(workspace.state())
     window.animate(false)
 end
 
@@ -79,8 +71,8 @@ function on_monitors_changed()
     window.request_redraw()
 end
 
-function on_workspace_changed(workspace_snapshot)
-    widgets.on_workspace_changed(workspace_snapshot)
+function on_workspace_changed()
+    widgets.on_workspace_changed()
 end
 
 function update(delta_time_in_seconds)

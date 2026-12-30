@@ -417,12 +417,19 @@ pointer_frame :: () {
     }
 }
 
-// The key's symbol without Shift and friends, so "a" stays "a".
+// The key's symbol without Shift and friends, so "a" stays "a". Keypad keys have their navigation
+// meaning there (KP_Home..KP_Delete) and the digit one level up; take the digit, so "kp7" matches
+// whether or not NumLock is on.
 key_symbol :: (code: u32) -> u32 {
     syms: *u32;
     layout := xkb_state_key_get_layout(keyboard_state, code);
     count := xkb_keymap_key_get_syms_by_level(keyboard_keymap, code, layout, 0, *syms);
-    return ifx count > 0 then syms.* else 0;
+    sym := ifx count > 0 then syms.* else 0;
+    if sym >= 0xFF95 && sym <= 0xFF9F {
+        count = xkb_keymap_key_get_syms_by_level(keyboard_keymap, code, layout, 1, *syms);
+        if count > 0  sym = syms.*;
+    }
+    return sym;
 }
 
 append_key_text :: (win: *CWindow, code: u32) {

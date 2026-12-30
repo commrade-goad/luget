@@ -313,8 +313,10 @@ uniform vec4 text_color;
 
 void main () {
     vec4 texture_sample = texture(text_sampler, TextureCoords);
-    color = vec4(iterated_color.xyz, texture_sample.a * iterated_color.a); // text_color * texture_sample;
-    colorMask = vec4(texture_sample.rrr * color.a, 1.0);
+    // luget: coverage is in .r; it must be the alpha too, or a translucent window turns
+    // opaque over the whole glyph cell.
+    color = vec4(iterated_color.xyz, texture_sample.r * iterated_color.a);
+    colorMask = vec4(color.a);
 }
 #endif // FRAGMENT_SHADER
 GLSL

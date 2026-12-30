@@ -31,6 +31,7 @@ App :: struct {
     data_devices:  *wl_data_device_manager;
     idle_notifier: *ext_idle_notifier_v1;
     idle_inhibit:  *zwp_idle_inhibit_manager_v1;
+    lock_manager: *ext_session_lock_manager_v1;
     workspaces:    *ext_workspace_manager_v1;
     outputs:     [..] *Output;
     globals:     [..] string;
@@ -46,6 +47,7 @@ app_connect :: () -> bool {
     clipboard_listeners_init();
     workspace_listeners_init();
     idle_listeners_init();
+    session_listeners_init();
 
     app.display = wl_display_connect(null);
     if !app.display {
@@ -197,6 +199,8 @@ add_global :: (registry: *wl_registry, name: u32, interface_: string, version: u
         case "xdg_wm_base";
             app.wm_base = xx bind(registry, name, *xdg_wm_base_interface, min(version, 3));
             xdg_wm_base_add_listener(app.wm_base, *wm_base_listener, null);
+        case "ext_session_lock_manager_v1";
+            app.lock_manager = xx bind(registry, name, *ext_session_lock_manager_v1_interface, 1);
         case "wp_viewporter";
             app.viewporter = xx bind(registry, name, *wp_viewporter_interface, 1);
         case "wp_fractional_scale_manager_v1";

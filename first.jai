@@ -43,6 +43,7 @@ build :: () {
         tprint("%/staging/ext-workspace/ext-workspace-v1.xml", protocols),
         tprint("%/staging/ext-idle-notify/ext-idle-notify-v1.xml", protocols),
         tprint("%/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml", protocols),
+        tprint("%/staging/ext-session-lock/ext-session-lock-v1.xml", protocols),
     ];
 
     // Changes when the protocols or their version do.

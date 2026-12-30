@@ -180,6 +180,7 @@ LD :: #import "Linux_Display";
 #load "window.jai";
 #load "workspace.jai";
 #load "idle.jai";
+#load "session.jai";
 #load "graphics.jai";
 #load "font.jai";
 #load "image.jai";
