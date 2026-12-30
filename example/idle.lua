@@ -6,7 +6,7 @@ state = state or { renders = 0, updates = 0, out = "(running...)", monitors = 0 
 
 function init()
   window.animate(false)           -- the point: nothing is drawn unless something asked for it
-  state.win = window.create({ x = 40, y = 40, w = 700, h = 360, title = "idle", ewmh_type = "normal", fps = 30 })
+  state.win = window.create({ x = 40, y = 40, w = 700, h = 360, namespace = "luget-idle", fps = 30 })
   state.f = font.load("sans", { size = 26 })
   state.small = font.load("sans", { size = 18 })
   state.box = TextBox.new({ font = state.f, text = "héllo", max_length = 20 })

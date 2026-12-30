@@ -74,8 +74,8 @@ function render()
         draw.rect(0.03, 0.04, 0.94, 0.13, 0.15, 0.18, 0.28, 1)
         draw.text(state.title, "normalized coordinates", 0.06, 0.085, "#e8ecff")
         draw.text(state.body,
-            string.format("%dx%d  coords=%s  resizable=%s", sw, sh,
-                w:get_coords(), tostring(w:is_resizable())),
+            string.format("%dx%d  coords=%s", sw, sh,
+                w:get_coords()),
             0.97, 0.11, "#8fa3cc", { align = "right" })
 
         -- Sidebar with a hover highlight driven by normalized mouse coordinates.

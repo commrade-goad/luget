@@ -7,14 +7,26 @@ Font_Entry :: struct {
 
 g_fonts:       [..] *Font_Entry;        // handle = index + 1
 g_font_files:  Table(string, string);   // fontconfig pattern -> file
+g_font_data:   Table(string, string);   // file -> contents, which the font faces point into
 g_warned_font_handle: bool;
 
+// `size` is in pixels.
 get_font :: (path: string, size: int) -> *Simp.Dynamic_Font {
     if !path.count return null;
-    slash := find_index_from_right(path, #char "/");
-    directory := ifx slash >= 0 then slice(path, 0, slash) else ".";
-    name := ifx slash >= 0 then slice(path, slash + 1, path.count - slash - 1) else path;
-    return Simp.get_font_at_size(directory, name, size);
+    found, data := table_find(*g_font_data, path);
+    if !found {
+        data, _ = read_entire_file(path);
+        table_add(*g_font_data, copy_string(path), data);
+    }
+    if !data.count return null;
+    return Simp.get_font_at_size(path, data, max(size, 1));
+}
+
+// The font of a handle at the scale being drawn at.
+scaled_font :: (entry: *Font_Entry) -> *Simp.Dynamic_Font, float {
+    scale := window_scale();
+    font := get_font(entry.file, cast(int) (entry.size * scale + 0.5));
+    return ifx font then font else entry.font, scale;
 }
 
 fontconfig_match :: (pattern: string) -> file: string, family: string {
@@ -117,7 +129,7 @@ is_space :: (code: u32) -> bool {
 }
 
 font_has :: (font: *Simp.Dynamic_Font, code: u32) -> bool {
-    return FT.FT_Get_Char_Index(font.private1, code) != 0;
+    return Simp.font_has_glyph(font, code);
 }
 
 fallback_font :: (code: u32, size: int) -> *Simp.Dynamic_Font {
@@ -151,12 +163,7 @@ find_fallback_file :: (code: u32, size: int) -> string {
 }
 
 fallback_usable :: (path: string, code: u32) -> bool {
-    Simp.ensure_fonts_are_initted();
-    face: FT.FT_Face;
-    if FT.FT_New_Face(Simp.font_library, temp_c_string(path), 0, *face) != 0 return false;
-    defer FT.FT_Done_Face(face);
-    if (face.face_flags & FT.FT_FACE_FLAG_SCALABLE) == 0 return false;
-    return FT.FT_Get_Char_Index(face, code) != 0;
+    return Simp.font_file_has_glyph(temp_c_string(path), code);
 }
 
 // Cuts `text` into runs by the font each part is drawn with.
@@ -202,14 +209,10 @@ text_width :: (font: *Simp.Dynamic_Font, text: string) -> s64 {
     return width;
 }
 
-// Draws one line, run by run, on the baseline `y`.
+// Draws one line, run by run, on the baseline `y`. In pixels.
 draw_text_line :: (font: *Simp.Dynamic_Font, x: s64, y: s64, text: string, color: Vector4) {
     pen := x;
-    for text_runs(font, text) {
-        width := Simp.prepare_text(it.font, it.text);
-        Simp.draw_prepared_text(it.font, pen, y, color);
-        pen += width;
-    }
+    for text_runs(font, text) pen += Simp.draw_text_pixels(it.font, pen, y, it.text, color);
 }
 
 wrap_line :: (lines: *[..] string, font: *Simp.Dynamic_Font, text: string, max_width: s64) {
@@ -294,11 +297,12 @@ lua_font_measure :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         entry := font_entry(L, 1);
         if !entry { Lua.lua_pushnil(L); return 1; }
-        lines := layout_lines(entry.font, Lua.check_string(L, 2), 0);
+        font, scale := scaled_font(entry);
+        lines := layout_lines(font, Lua.check_string(L, 2), 0);
         width: s64;
-        for lines width = max(width, text_width(entry.font, it));
-        Lua.lua_pushnumber(L, cast(float64) width);
-        Lua.lua_pushnumber(L, cast(float64) (lines.count * entry.font.default_line_spacing));
+        for lines width = max(width, text_width(font, it));
+        Lua.lua_pushnumber(L, width / cast(float64) scale);
+        Lua.lua_pushnumber(L, lines.count * font.default_line_spacing / cast(float64) scale);
     }
     return 2;
 }
@@ -308,12 +312,13 @@ lua_font_measure_wrapped :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         entry := font_entry(L, 1);
         if !entry { Lua.lua_pushnil(L); return 1; }
-        box := cast(s64) Lua.luaL_checknumber(L, 3);
-        lines := layout_lines(entry.font, Lua.check_string(L, 2), box);
+        font, scale := scaled_font(entry);
+        box := cast(s64) (Lua.luaL_checknumber(L, 3) * scale);
+        lines := layout_lines(font, Lua.check_string(L, 2), box);
         width: s64;
-        for lines width = max(width, text_width(entry.font, it));
-        Lua.lua_pushnumber(L, cast(float64) width);
-        Lua.lua_pushnumber(L, cast(float64) (lines.count * entry.font.default_line_spacing));
+        for lines width = max(width, text_width(font, it));
+        Lua.lua_pushnumber(L, width / cast(float64) scale);
+        Lua.lua_pushnumber(L, lines.count * font.default_line_spacing / cast(float64) scale);
         Lua.lua_pushinteger(L, lines.count);
     }
     return 3;
@@ -324,8 +329,9 @@ lua_font_wrap :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         entry := font_entry(L, 1);
         if !entry { Lua.lua_pushnil(L); return 1; }
-        box := cast(s64) Lua.luaL_checknumber(L, 3);
-        lines := layout_lines(entry.font, Lua.check_string(L, 2), box);
+        font, scale := scaled_font(entry);
+        box := cast(s64) (Lua.luaL_checknumber(L, 3) * scale);
+        lines := layout_lines(font, Lua.check_string(L, 2), box);
         Lua.lua_createtable(L, cast(s32) lines.count, 0);
         for lines {
             Lua.lua_pushlstring(L, it.data, cast(u64) it.count);
@@ -340,9 +346,10 @@ lua_font_metrics :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         entry := font_entry(L, 1);
         if !entry { Lua.lua_pushnil(L); return 1; }
-        Lua.lua_pushnumber(L, cast(float64) entry.font.typical_ascender);
-        Lua.lua_pushnumber(L, cast(float64) entry.font.typical_descender);
-        Lua.lua_pushnumber(L, cast(float64) entry.font.default_line_spacing);
+        font, scale := scaled_font(entry);
+        Lua.lua_pushnumber(L, font.typical_ascender / cast(float64) scale);
+        Lua.lua_pushnumber(L, font.typical_descender / cast(float64) scale);
+        Lua.lua_pushnumber(L, font.default_line_spacing / cast(float64) scale);
     }
     return 3;
 }
@@ -350,7 +357,7 @@ lua_font_metrics :: (L: *Lua.lua_State) -> s32 #c_call {
 draw_text_common :: (L: *Lua.lua_State, box_at: s32, color_at: s32) -> s32 {
     entry := font_entry(L, 1);
     if !entry return 0;
-    font := entry.font;
+    font, scale := scaled_font(entry);
     text := Lua.check_string(L, 2);
     x_f := cast(float) Lua.luaL_checknumber(L, 3);
     y_f := cast(float) Lua.luaL_checknumber(L, 4);
@@ -362,9 +369,10 @@ draw_text_common :: (L: *Lua.lua_State, box_at: s32, color_at: s32) -> s32 {
         x_f *= nw; y_f *= nh;
         if box_f > 0.0 box_f *= nw;
     }
-    x := cast(s64) x_f;
-    y := cast(s64) y_f;
-    box := cast(s64) box_f;
+    // Text is laid out in pixels; the script speaks logical units.
+    x := cast(s64) floor(x_f * scale + 0.5);
+    y := cast(s64) floor(y_f * scale + 0.5);
+    box := cast(s64) (box_f * scale);
     color, next := lua_text_color(L, color_at);
 
     align := "left";
@@ -374,7 +382,9 @@ draw_text_common :: (L: *Lua.lua_State, box_at: s32, color_at: s32) -> s32 {
         align = opt_table_string(L, next, "align", "left");
         underline = opt_table_bool(L, next, "underline", false);
         strike = opt_table_bool(L, next, "strike", false);
-        line_height = opt_table_int(L, next, "line_height", line_height);
+        push_table_field(L, next, "line_height");
+        if Lua.lua_isnumber(L, -1) line_height = cast(s64) (Lua.lua_tonumber(L, -1) * scale + 0.5);
+        Lua.lua_pop(L, 1);
     }
 
     lines := layout_lines(font, text, box);
@@ -392,20 +402,21 @@ draw_text_common :: (L: *Lua.lua_State, box_at: s32, color_at: s32) -> s32 {
         if underline || strike {
             Simp.immediate_flush();
             Simp.set_shader_for_color(true);
-            left := cast(float) line_x;
+            left := line_x / scale;
+            right := left + width / scale;
             if underline {
-                top := cast(float) baseline + cast(float) font.character_height * 0.1;
-                Simp.immediate_quad(left, top, left + cast(float) width, top + thickness, color);
+                top := (baseline + font.character_height * 0.1) / scale;
+                Simp.immediate_quad(left, top, right, top + thickness / scale, color);
             }
             if strike {
-                top := cast(float) baseline - cast(float) font.typical_ascender * 0.3;
-                Simp.immediate_quad(left, top, left + cast(float) width, top + thickness, color);
+                top := (baseline - font.typical_ascender * 0.3) / scale;
+                Simp.immediate_quad(left, top, right, top + thickness / scale, color);
             }
             Simp.immediate_flush();
         }
     }
-    ret_w := cast(float) widest;
-    ret_h := cast(float) (lines.count * line_height);
+    ret_w := widest / scale;
+    ret_h := lines.count * line_height / scale;
     if normalized {
         ret_w /= nw;
         ret_h /= nh;
@@ -458,5 +469,5 @@ font_bindings_register :: (L: *Lua.lua_State) {
 #import "Process";
 #import "Hash_Table";
 Unicode :: #import "Unicode";
-FT :: #import "freetype";
 FC :: #import "fontconfig";
+#import "File";

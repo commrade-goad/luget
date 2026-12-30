@@ -1,4 +1,4 @@
--- Input state example: hover, global pointer, keyboard modifiers, key repeat and the
+-- Input state example: hover, pointer, clipboard, keyboard modifiers, key repeat and the
 -- extended key-name aliases, plus a TextBox whose editing keys repeat while held.
 --
 -- Move the pointer into/out of the window and hold Backspace/Delete/Left/Right to see
@@ -20,8 +20,9 @@ function init()
     state.small = font.load("sans", { size = 13 })
     state.win = window.create({
         x = 90, y = 90, w = 760, h = 500,
-        title = "input events: hover, mods, repeats",
-        ewmh_type = "normal",
+        namespace = "luget-input",
+        keyboard = "on_demand",
+        cursor = "text",
         fps = 60,
     })
     state.box = TextBox.new({
@@ -54,11 +55,15 @@ function update(dt)
         state.both_mods = w:has_mod("shift", "ctrl")
 
         -- TextBox uses win:is_key_repeated for Backspace/Delete/Left/Right so holding
-        -- an editing key keeps editing at the X11 key-repeat rate.
+        -- an editing key keeps editing at the compositor's key-repeat rate.
         state.box:update(w)
 
-        -- Local mouse stays in window pixels; mouse.get_global_pos() is in root pixels.
-        state.mouse_global = { mouse.get_global_pos() }
+        if w:is_mouse_pressed("left") then state.last = "click at " .. table.concat({ w:get_mouse_pos() }, ", ") end
+        local wheel = w:get_mouse_wheel()
+        if wheel ~= 0 then state.last = "wheel " .. wheel end
+
+        if w:has_mod("ctrl") and w:is_key_pressed("c") then clipboard.set(state.box.text) end
+        if w:has_mod("ctrl") and w:is_key_pressed("v") then state.box:insert(clipboard.get() or "") end
     elseif w then
         window.quit()
     end
@@ -73,8 +78,6 @@ function render()
 
     local sw, sh = w:get_size()
     local mx, my = w:get_mouse_pos()
-    local mg = state.mouse_global or { 0, 0 }
-    local gx, gy = mg[1] or 0, mg[2] or 0
     local hovered = w:is_hovered()
 
     local mods = {}
@@ -92,7 +95,6 @@ function render()
         draw.text(state.body, "is_hovered = " .. tostring(hovered), 52, 128, "#e8ecff")
 
         draw.text(state.body, string.format("local mouse:  %d, %d", mx, my), 290, 108, "#b8c7e6")
-        draw.text(state.body, string.format("global mouse: %d, %d", gx, gy), 290, 138, "#b8c7e6")
         draw.text(state.body, "modifiers: " .. (#mods > 0 and table.concat(mods, "+") or "none") ..
             "    has_mod(\"shift\",\"ctrl\") = " .. tostring(state.both_mods),
             36, 190, "#9fc4ff")
@@ -112,7 +114,7 @@ function render()
         draw.text(state.small,
             "left, right, up, down, f12, kp_enter ...  has_mod(\"shift\"), has_mod(\"ctrl\",\"shift\")",
             36, 410, "#6f82a8")
-        draw.text(state.small, "ESC quits", 36, sh - 32, "#6f82a8")
+        draw.text(state.small, "Ctrl+C copies the box, Ctrl+V pastes into it. ESC quits", 36, sh - 32, "#6f82a8")
     w:end_drawing()
 end
 

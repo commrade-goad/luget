@@ -1,7 +1,22 @@
+// luget: desktop widgets on wlr-layer-shell, scripted in Lua.
+//
+//   luget script.lua    run a script, reloading it when it changes
+//   luget --globals     print what the compositor offers
+
 main :: () {
     args := get_command_line_arguments();
     if args.count < 2 {
         print("Usage: % <script.lua>\n", args[0]);
+        return;
+    }
+
+    input_init();
+    signal(SIGPIPE, SIG_IGN);  // A paste target that goes away must not end us.
+    // Subpixel text needs an opaque background, which widgets often do not have.
+    Simp.set_anti_aliasing(.normal);
+    if !app_connect()  exit(1);
+    if args[1] == "--globals" {
+        for app.globals  print("%\n", it);
         return;
     }
 
@@ -42,9 +57,6 @@ main :: () {
     }
     watch_script(*script);
 
-    live_windows: [..] *CWindow;
-    defer array_reset(*live_windows);
-
     last_update   := seconds_since_init();
     next_frame    := last_update;
     last_poll     := last_update;
@@ -52,16 +64,17 @@ main :: () {
 
     while !g_app_quit {
         now := seconds_since_init();
-        array_reset_keeping_memory(*live_windows);
-        window_collect_live(*live_windows);
-
-        // Sleep until X, a file, a command or a timer has something for us.
-        loop_wait(loop_timeout(now, next_frame, fallback_poll), live_windows.count > 0);
+        if !loop_wait(loop_timeout(now, next_frame, fallback_poll)) {
+            log_error("Lost the connection to the compositor.\n");
+            break;
+        }
         now = seconds_since_init();
-
-        if live_windows.count > 0 poll_events(live_windows);
         reset_temporary_storage();
+
+        input_pump_repeat(now);
+        windows_reap();
         workspace_poll(L);
+        idle_dispatch(L);
 
         if jobs_pump(now) g_redraw = true; // a command finished (and its callback ran)
         fd_watches_pump();                 // descriptors scripts asked to be woken for
@@ -70,7 +83,7 @@ main :: () {
         if !files_changed && fallback_poll && now - last_poll >= RELOAD_POLL_SECONDS files_changed = true;
         if files_changed {
             last_poll = now;
-            if window_has_active() shaders_poll_reload();
+            shaders_poll_reload();
             if script_changed(L, *script) {
                 if script_load(L, *script) {
                     if !script.initialized {
@@ -93,14 +106,13 @@ main :: () {
             g_redraw = true;
         }
 
-        for live_windows if it.dirty g_redraw = true;
         if g_wake_at >= 0 && now >= g_wake_at { g_wake_at = -1; g_redraw = true; }
 
         if g_error_text.count && !g_ever_had_window && !g_error_window_id error_window_create(L);
         if g_ever_had_window && !window_any_open() break;
 
         interval: float64 = ifx g_target_fps > 0 then 1.0 / cast(float64) g_target_fps else 0.0;
-        frame_due := now >= next_frame && (g_animating || g_redraw);
+        frame_due := now >= next_frame && (g_animating || g_redraw) && windows_can_draw();
 
         // update() runs once per frame when animating, and on every wake-up when idle.
         updated := false;
@@ -113,11 +125,10 @@ main :: () {
 
         // An update() that asked for a frame after a click or key press gets it now, even before next_frame:
         // render() has to see the edge flags that update() saw, and they are cleared after this iteration.
-        if updated && !frame_due && g_redraw && window_has_input_edges() frame_due = true;
+        if updated && !frame_due && g_redraw && windows_have_input_edges() && windows_can_draw() frame_due = true;
 
-        if frame_due && window_any_open() {
+        if frame_due {
             g_redraw = false;
-            for live_windows it.dirty = false;
             g_call_failed = false;
             if !script_call(L, *script, "render") script_call(L, *script, "draw");
             if g_call_failed error_finish_frame();
@@ -128,13 +139,14 @@ main :: () {
         }
 
         // Input edge flags stay valid through render() of the frame that consumed them.
-        if updated clear_frame_input_edges();
+        if updated for g_windows if it clear_input_edges(*it.input);
     }
 
     script_call(L, *script, "shutdown");
     jobs_shutdown();
     graphics_shutdown();
     windows_destroy_all();
+    wl_display_flush(app.display);
     for r: g_required_files {
         free(r.name);
         free(r.path);
@@ -142,12 +154,32 @@ main :: () {
     array_reset(*g_required_files);
 }
 
+windows_have_input_edges :: () -> bool {
+    for g_windows  if it && has_input_edges(it.input)  return true;
+    return false;
+}
+
 #import "Basic";
+#import "File";
 #import "File_Utilities";
+#import "Hash_Table";
+#import "Math";
+#import "String";
 #import "POSIX";
+Posix :: #import "POSIX";
 Lua :: #import "luajit";
-#load "workspace.jai";
+Simp :: #import "Simp";
+LD :: #import "Linux_Display";
+#import "Wayland";
+#import "Xkbcommon";
+
+#load "wayland_app.jai";
+#load "surface.jai";
+#load "input.jai";
+#load "clipboard.jai";
 #load "window.jai";
+#load "workspace.jai";
+#load "idle.jai";
 #load "graphics.jai";
 #load "font.jai";
 #load "image.jai";

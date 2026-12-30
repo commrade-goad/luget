@@ -1,5 +1,4 @@
 local dbus = require("dbus")
-local xss = require("xss")
 
 local M = {}
 
@@ -7,8 +6,6 @@ local bus
 local inhibitors = {}   -- cookie -> record
 local next_cookie = 1
 local opts
-local next_keepalive = 0
-local last_active = false
 
 local function active() return next(inhibitors) ~= nil end
 M.active = active
@@ -24,9 +21,7 @@ end
 
 local function changed()
     local now_active = active()
-    xss.suspend(now_active)
-    if now_active then next_keepalive = 0 end   -- reset the timers right away
-    last_active = now_active
+    idle.set_inhibit(now_active)
     if opts.on_change then opts.on_change(now_active, M.list()) end
     if window and window.request_redraw then window.request_redraw() end
 end
@@ -60,7 +55,6 @@ local IFACE = "org.freedesktop.ScreenSaver"
 function M.start(o)
     opts = o or {}
     opts.poll = opts.poll or 0.25
-    opts.keepalive = opts.keepalive or 30
     if bus then return true end
 
     local b, err = dbus.connect("session")
@@ -81,10 +75,10 @@ function M.start(o)
         end)
         b:on_method(path, IFACE, "GetActive", function() return "b", false end)  -- we never show a saver of our own
         b:on_method(path, IFACE, "GetSessionIdleTime", function()
-            return "u", math.floor((xss.idle() or 0))
+            return "u", 0  -- Wayland only tells us when a timeout passes, not how long it has been
         end)
         b:on_method(path, IFACE, "GetActiveTime", function() return "u", 0 end)
-        b:on_method(path, IFACE, "SimulateUserActivity", function() xss.reset() end)
+        b:on_method(path, IFACE, "SimulateUserActivity", function() end)  -- no Wayland request for it
         b:on_method(path, IFACE, "Lock", function() if opts.on_lock then opts.on_lock() end end)
         b:on_method(path, IFACE, "SetActive", function(args)
             if args[1] and opts.on_lock then opts.on_lock() end
@@ -109,10 +103,10 @@ end
 function M.stop()
     if bus then bus:close(); bus = nil end
     inhibitors = {}
-    xss.suspend(false)
+    idle.set_inhibit(false)
 end
 
--- Call from update(). Pumps the bus, keeps the screensaver quiet while inhibited, and re-arms the wake-up.
+-- Call from update(). Pumps the bus. The inhibitor sits on the script's windows, so one has to be shown.
 function M.update()
     if not bus then return end
     local ok, err = bus:poll()
@@ -121,17 +115,7 @@ function M.update()
         M.stop()
         return
     end
-    local wait
-    if active() then
-        local t = xss.now()
-        if t >= next_keepalive then
-            xss.reset()    -- also covers servers where XScreenSaverSuspend is missing
-            next_keepalive = t + opts.keepalive
-        end
-        wait = math.max(next_keepalive - t, 0.05)   -- the only timer needed: the next keepalive
-    end
-    if not bus.watched then wait = opts.poll end     -- no loop.watch_fd: poll the bus
-    if wait and window and window.wake_in then window.wake_in(wait) end
+    if not bus.watched and window and window.wake_in then window.wake_in(opts.poll) end -- no loop.watch_fd
 end
 
 return M

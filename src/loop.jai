@@ -112,32 +112,50 @@ fd_watches_pump :: () -> bool {
     return ran;
 }
 
-loop_wait :: (seconds: float64, windows_exist: bool) {
-    display := x_global_display;
-    if display && windows_exist {
-        XFlush(display);
-        if XPending(display) > 0 return;
+// Sleeps until the compositor, a watched file, a command or a timer has something.
+// False once the connection is gone.
+loop_wait :: (seconds: float64) -> bool {
+    timeout := seconds;
+    // Events already read but not handled: handle them and do not sleep on them.
+    while wl_display_prepare_read(app.display) != 0 {
+        if wl_display_dispatch_pending(app.display) < 0 return false;
+        timeout = 0;
     }
-    if seconds <= 0 return;
+    wl_display_flush(app.display);
 
     fds: [..] pollfd;
     fds.allocator = temporary_allocator;
-    if display && windows_exist array_add(*fds, .{fd = XConnectionNumber(display), events = POLLIN});
+    array_add(*fds, .{fd = wl_display_get_fd(app.display), events = POLLIN});
     if g_watch_fd >= 0 array_add(*fds, .{fd = g_watch_fd, events = POLLIN});
     jobs_collect_fds(*fds);
     fd_watches_collect(*fds);
-    if fds.count == 0 { sleep_milliseconds(cast(s32) (seconds * 1000)); return; }
-    poll(fds.data, cast(u64) fds.count, cast(s32) (seconds * 1000) + 1);
+
+    ready := poll(fds.data, cast(u64) fds.count, cast(s32) ceil(timeout * 1000));
+    if ready > 0 && (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) wl_display_read_events(app.display);
+    else wl_display_cancel_read(app.display);
+    return wl_display_dispatch_pending(app.display) >= 0;
 }
 
 loop_timeout :: (now: float64, next_frame: float64, fallback_poll: bool) -> float64 {
     timeout: float64 = 3600.0;
-    if g_animating || g_redraw timeout = next_frame - now;
+    // With every window waiting for its frame callback there is nothing to draw until one comes.
+    if (g_animating || g_redraw) && windows_can_draw() timeout = next_frame - now;
     if g_wake_at >= 0 timeout = min(timeout, g_wake_at - now);
     job_wake := jobs_next_wake();
     if job_wake >= 0 timeout = min(timeout, job_wake - now);
+    repeat := input_next_repeat();
+    if repeat >= 0 timeout = min(timeout, repeat - now);
     if fallback_poll timeout = min(timeout, RELOAD_POLL_SECONDS);
     return max(timeout, 0);
+}
+
+windows_can_draw :: () -> bool {
+    any := false;
+    for g_windows if it && !it.quit {
+        if surface_ready(it) return true;
+        any = true;
+    }
+    return !any; // without windows the script's render() still runs
 }
 
 lua_window_animate :: (L: *Lua.lua_State) -> s32 #c_call {
@@ -230,3 +248,18 @@ loop_bindings_register :: (L: *Lua.lua_State) {
     Lua.lua_pushcclosure(L, lua_window_wake_in, 0);        Lua.set_field(L, -2, "wake_in");
     Lua.lua_pop(L, 1);
 }
+
+IN_CLOSE_WRITE :: 0x8;
+IN_MOVED_TO    :: 0x80;
+IN_CREATE      :: 0x100;
+
+inotify_event :: struct {
+    wd:     s32;
+    mask:   u32;
+    cookie: u32;
+    len:    u32;
+}
+
+libc_ :: #library,system "libc";
+inotify_init1     :: (flags: s32) -> s32 #foreign libc_;
+inotify_add_watch :: (fd: s32, path: *u8, mask: u32) -> s32 #foreign libc_;

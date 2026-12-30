@@ -95,12 +95,12 @@ lua_draw_circle_outline :: (L: *Lua.lua_State) -> s32 #c_call {
             for i: 0..segments - 1 {
                 a0 := step * cast(float) i;
                 a1 := step * cast(float) (i + 1);
-                o0 := Vector3.{ cx + cos(a0) * radius, cy + sin(a0) * radius, 0 };
-                o1 := Vector3.{ cx + cos(a1) * radius, cy + sin(a1) * radius, 0 };
-                i0 := Vector3.{ cx + cos(a0) * inner,  cy + sin(a0) * inner,  0 };
-                i1 := Vector3.{ cx + cos(a1) * inner,  cy + sin(a1) * inner,  0 };
-                Simp.immediate_triangle(o0, o1, i0, c, c, c);
-                Simp.immediate_triangle(o1, i1, i0, c, c, c);
+                o0 := Vector2.{ cx + cos(a0) * radius, cy + sin(a0) * radius };
+                o1 := Vector2.{ cx + cos(a1) * radius, cy + sin(a1) * radius };
+                i0 := Vector2.{ cx + cos(a0) * inner,  cy + sin(a0) * inner };
+                i1 := Vector2.{ cx + cos(a1) * inner,  cy + sin(a1) * inner };
+                Simp.immediate_triangle(o0, o1, i0, c);
+                Simp.immediate_triangle(o1, i1, i0, c);
             }
         }
     }
@@ -131,10 +131,10 @@ lua_draw_circle :: (L: *Lua.lua_State) -> s32 #c_call {
             a0 := step * cast(float) i;
             a1 := step * cast(float) (i + 1);
             Simp.immediate_triangle(
-                .{ cx, cy, 0 },
-                .{ cx + cos(a0) * radius, cy + sin(a0) * radius, 0 },
-                .{ cx + cos(a1) * radius, cy + sin(a1) * radius, 0 },
-                c, c, c);
+                .{ cx, cy },
+                .{ cx + cos(a0) * radius, cy + sin(a0) * radius },
+                .{ cx + cos(a1) * radius, cy + sin(a1) * radius },
+                c);
         }
     }
     return 0;
@@ -177,14 +177,14 @@ SHADER_PRELUDE :: #string GLSL
 OUT_IN vec4 vertex_color;
 OUT_IN vec2 texture_uv;
 #ifdef VERTEX_SHADER
-in vec3 position;
-in vec4 color_scale;
-in vec2 uv_0;
-uniform mat4 transform;
+layout(location = 0) in vec2 vert_position;
+layout(location = 1) in vec4 vert_color;
+layout(location = 2) in vec2 vert_uv0;
+uniform mat4 projection;
 void main() {
-    gl_Position = transform * vec4(position, 1.0);
-    vertex_color = color_scale;
-    texture_uv = uv_0;
+    gl_Position = projection * vec4(vert_position, 0.0, 1.0);
+    vertex_color = vert_color;
+    texture_uv = vert_uv0;
 }
 #else
 out vec4 result;
@@ -211,7 +211,9 @@ Shader_Entry :: struct {
     shader:        Simp.Shader;
     modtime:       Apollo_Time;
     pending:       bool;
-    rect_size_loc: s32 = -1;   // where the program has `rect_size`, if it uses it
+    rect_size_loc:  s32 = -1;  // where the program has `rect_size`, if it uses it
+    projection_loc: s32 = -1;
+    diffuse_loc:    s32 = -1;
 }
 
 g_shaders:       [..] *Shader_Entry;
@@ -263,16 +265,31 @@ shader_compile_from_disk :: (entry: *Shader_Entry) {
 
 shader_compile :: (entry: *Shader_Entry, user_source: string) -> bool {
     source := shader_build_source(user_source);
-    program := Simp.get_shader_program(source);
+    program := Simp.compile_shader_program(source);
     if program == 0 return false;
 
-    if entry.shader.gl_handle != 0 GL.gl.glDeleteProgram(entry.shader.gl_handle);
+    if entry.shader.gl_handle != 0 glDeleteProgram(entry.shader.gl_handle);
 
-    entry.shader.gl_handle   = program;
-    entry.shader.alpha_blend = true;
-    Simp.backend_update_shader_parameter_locations(*entry.shader);
-    entry.rect_size_loc = GL.gl.glGetUniformLocation(program, "rect_size");
+    entry.shader.gl_handle       = program;
+    entry.shader.alpha_blend     = true;
+    entry.shader.position_loc    = 0;
+    entry.shader.color_scale_loc = 1;
+    entry.shader.uv_0_loc        = 2;
+    entry.rect_size_loc  = glGetUniformLocation(program, "rect_size");
+    entry.projection_loc = glGetUniformLocation(program, "projection");
+    entry.diffuse_loc    = glGetUniformLocation(program, "diffuse_texture");
     return true;
+}
+
+// For the program in use.
+shader_apply_uniforms :: (entry: *Shader_Entry, texture: *Simp.Texture, w: float, h: float) {
+    width, height := Simp.render_target_size();
+    projection := Simp.projection_matrix(width, height);
+    if entry.projection_loc >= 0 glUniformMatrix4fv(entry.projection_loc, 1, GL_TRUE, *projection._11);
+    if entry.rect_size_loc  >= 0 glUniform2f(entry.rect_size_loc, w, h);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, texture.gl_handle);
+    if entry.diffuse_loc >= 0 glUniform1i(entry.diffuse_loc, 0);
 }
 
 shader_get :: (handle: s64) -> *Shader_Entry {
@@ -282,13 +299,11 @@ shader_get :: (handle: s64) -> *Shader_Entry {
 
 shader_ready :: () {
     if g_composite return;
-    Simp.ensure_renderer();
     g_composite = New(Shader_Entry);
     shader_compile(g_composite, COMPOSITE_SOURCE);
 }
 
 shaders_poll_reload :: () {
-    if !window_has_active() return;
     shader_ready();
 
     for entry: g_shaders {
@@ -304,13 +319,13 @@ shaders_poll_reload :: () {
 
 shaders_free_all :: () {
     for entry: g_shaders {
-        if entry.shader.gl_handle != 0 GL.gl.glDeleteProgram(entry.shader.gl_handle);
+        if entry.shader.gl_handle != 0 glDeleteProgram(entry.shader.gl_handle);
         free(entry.path);
         free(entry);
     }
     array_reset(*g_shaders);
     if g_composite {
-        if g_composite.shader.gl_handle != 0 GL.gl.glDeleteProgram(g_composite.shader.gl_handle);
+        if g_composite.shader.gl_handle != 0 glDeleteProgram(g_composite.shader.gl_handle);
         free(g_composite);
         g_composite = null;
     }
@@ -324,7 +339,7 @@ lua_shader_load :: (L: *Lua.lua_State) -> s32 #c_call {
 
         for entry, i: g_shaders {
             if entry.path == path {
-                if window_has_active() && entry.pending {
+                if entry.pending {
                     shader_ready();
                     shader_compile_from_disk(entry);
                 }
@@ -338,10 +353,8 @@ lua_shader_load :: (L: *Lua.lua_State) -> s32 #c_call {
         entry.path    = copy_string(path);
         entry.pending = true;
 
-        if window_has_active() {
-            shader_ready();
-            shader_compile_from_disk(entry);
-        }
+        shader_ready();
+        shader_compile_from_disk(entry);
 
         array_add(*g_shaders, entry);
         Lua.lua_pushinteger(L, g_shaders.count);
@@ -375,15 +388,15 @@ lua_uniform_location :: (L: *Lua.lua_State) -> *Shader_Entry, s32 {
     if !entry || entry.shader.gl_handle == 0 return null, -1;
 
     Simp.immediate_flush();
-    GL.gl.glUseProgram(entry.shader.gl_handle);
-    return entry, GL.gl.glGetUniformLocation(entry.shader.gl_handle, temp_c_string(name));
+    glUseProgram(entry.shader.gl_handle);
+    return entry, glGetUniformLocation(entry.shader.gl_handle, temp_c_string(name));
 }
 
 // shader.set_int(sh, name, v)
 lua_shader_set_int :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         entry, loc := lua_uniform_location(L);
-        if entry && loc >= 0 GL.gl.glUniform1i(loc, cast(s32) Lua.luaL_checkinteger(L, 3));
+        if entry && loc >= 0 glUniform1i(loc, cast(s32) Lua.luaL_checkinteger(L, 3));
     }
     return 0;
 }
@@ -392,7 +405,7 @@ lua_shader_set_int :: (L: *Lua.lua_State) -> s32 #c_call {
 lua_shader_set_float :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         entry, loc := lua_uniform_location(L);
-        if entry && loc >= 0 GL.gl.glUniform1f(loc, cast(float) Lua.luaL_checknumber(L, 3));
+        if entry && loc >= 0 glUniform1f(loc, cast(float) Lua.luaL_checknumber(L, 3));
     }
     return 0;
 }
@@ -402,7 +415,7 @@ lua_shader_set_vec2 :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         entry, loc := lua_uniform_location(L);
         if entry && loc >= 0 {
-            GL.gl.glUniform2f(loc, cast(float) Lua.luaL_checknumber(L, 3), cast(float) Lua.luaL_checknumber(L, 4));
+            glUniform2f(loc, cast(float) Lua.luaL_checknumber(L, 3), cast(float) Lua.luaL_checknumber(L, 4));
         }
     }
     return 0;
@@ -413,7 +426,7 @@ lua_shader_set_vec3 :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         entry, loc := lua_uniform_location(L);
         if entry && loc >= 0 {
-            GL.gl.glUniform3f(loc,
+            glUniform3f(loc,
                 cast(float) Lua.luaL_checknumber(L, 3), cast(float) Lua.luaL_checknumber(L, 4),
                 cast(float) Lua.luaL_checknumber(L, 5));
         }
@@ -426,7 +439,7 @@ lua_shader_set_vec4 :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         entry, loc := lua_uniform_location(L);
         if entry && loc >= 0 {
-            GL.gl.glUniform4f(loc,
+            glUniform4f(loc,
                 cast(float) Lua.luaL_checknumber(L, 3), cast(float) Lua.luaL_checknumber(L, 4),
                 cast(float) Lua.luaL_checknumber(L, 5), cast(float) Lua.luaL_checknumber(L, 6));
         }
@@ -442,10 +455,10 @@ lua_shader_set_texture :: (L: *Lua.lua_State) -> s32 #c_call {
         slot := cast(s32) Lua.luaL_optinteger(L, 4, 0);
         if entry && loc >= 0 && gl_texture != 0 {
             unit := slot + 1;
-            GL.gl.glActiveTexture(cast(u32) (GL.GL_TEXTURE0 + unit));
-            GL.glBindTexture(GL.GL_TEXTURE_2D, gl_texture);
-            GL.gl.glActiveTexture(GL.GL_TEXTURE0);
-            GL.gl.glUniform1i(loc, unit);
+            glActiveTexture(cast(u32) (GL_TEXTURE0 + unit));
+            glBindTexture(GL_TEXTURE_2D, gl_texture);
+            glActiveTexture(GL_TEXTURE0);
+            glUniform1i(loc, unit);
         }
     }
     return 0;
@@ -453,7 +466,8 @@ lua_shader_set_texture :: (L: *Lua.lua_State) -> s32 #c_call {
 
 Buffer :: struct {
     texture: Simp.Texture;
-    w, h:    s32;
+    w, h:    s32;    // logical
+    scale:   float;  // pixels per unit it was made at
     sampler: Sampler; // kept here: a resize makes a new texture, which gets the same settings
 }
 
@@ -471,29 +485,38 @@ buffer_target_apply :: (handle: s64) {
     buf := buffer_get(handle);
     if handle == 0 || !buf {
         g_current_target = 0;
-        win := window_get_active();
-        if win Simp.set_render_target(win.window, .LEFT_HANDED);
+        window_target_apply(window_get_active());
     } else {
         g_current_target = handle;
-        Simp.set_render_target(*buf.texture, .LEFT_HANDED);
+        Simp.set_render_target(*buf.texture);
+        Simp.set_projection_scale(buf.scale);
     }
 }
 
+target_scale :: () -> float {
+    buf := buffer_get(g_current_target);
+    if buf return buf.scale;
+    return window_scale();
+}
+
 buffer_release_texture :: (buf: *Buffer) {
-    Simp.immediate_set_texture(null);
+    Simp.immediate_flush();
     Simp.texture_destroy(*buf.texture);
 }
 
 buffer_make_texture :: (buf: *Buffer, w: s32, h: s32) -> bool {
-    buf.texture = Simp.texture_create_render_target(w, h, .RGBA8);
+    scale := window_scale();
+    made := Simp.texture_create_render_target(cast(s32) max(w * scale + 0.5, 1.0), cast(s32) max(h * scale + 0.5, 1.0), .RGBA8);
+    buf.texture = made.*;
+    free(made);
     if buf.texture.gl_handle == 0 return false;
 
-    buf.w = w;
-    buf.h = h;
+    buf.w, buf.h = w, h;
+    buf.scale = scale;
     sampler_apply(buf.texture.gl_handle, buf.sampler);
 
     previous := g_current_target;
-    Simp.set_render_target(*buf.texture, .LEFT_HANDED);
+    Simp.set_render_target(*buf.texture);
     Simp.clear_render_target(0, 0, 0, 0);
     buffer_target_apply(previous);
     return true;
@@ -504,12 +527,11 @@ lua_buffer_create :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         w := cast(s32) Lua.luaL_checkinteger(L, 1);
         h := cast(s32) Lua.luaL_checkinteger(L, 2);
-        if w <= 0 || h <= 0 || !window_has_active() {
+        if w <= 0 || h <= 0 {
             Lua.lua_pushnil(L);
             return 1;
         }
 
-        Simp.ensure_renderer();
         buf := New(Buffer);
         if !buffer_make_texture(buf, w, h) {
             free(buf);
@@ -539,7 +561,7 @@ lua_buffer_resize :: (L: *Lua.lua_State) -> s32 #c_call {
         h := cast(s32) Lua.luaL_checkinteger(L, 3);
         buf := buffer_get(handle);
 
-        if !buf || w <= 0 || h <= 0 || handle == g_current_target || !window_has_active() {
+        if !buf || w <= 0 || h <= 0 || handle == g_current_target {
             Lua.push_bool(L, false);
             return 1;
         }
@@ -566,13 +588,21 @@ lua_buffer_begin :: (L: *Lua.lua_State) -> s32 #c_call {
             return 0;
         }
 
+        // The window it is drawn to moved to another scale: make the texture again.
+        if buf.scale != window_scale() && handle != g_current_target {
+            buffer_release_texture(buf);
+            buffer_make_texture(buf, buf.w, buf.h);
+        }
+
         Simp.immediate_flush();
         array_add(*g_target_stack, g_current_target);
         buffer_target_apply(handle);
         clip_enter_target();
-        Simp.clear_render_target(
-            cast(float) Lua.luaL_optnumber(L, 2, 0.0), cast(float) Lua.luaL_optnumber(L, 3, 0.0),
-            cast(float) Lua.luaL_optnumber(L, 4, 0.0), cast(float) Lua.luaL_optnumber(L, 5, 0.0));
+        r := cast(float) Lua.luaL_optnumber(L, 2, 0.0);
+        g := cast(float) Lua.luaL_optnumber(L, 3, 0.0);
+        b := cast(float) Lua.luaL_optnumber(L, 4, 0.0);
+        a := cast(float) Lua.luaL_optnumber(L, 5, 0.0);
+        Simp.clear_render_target(r*a, g*a, b*a, a);
     }
     return 0;
 }
@@ -629,7 +659,7 @@ lua_buffer_set_filter :: (L: *Lua.lua_State) -> s32 #c_call {
         buf := buffer_get(cast(s64) Lua.luaL_checkinteger(L, 1));
         if buf {
             lua_sampler_set_filter_from_lua(L, *buf.sampler);
-            if window_has_active() sampler_apply(buf.texture.gl_handle, buf.sampler);
+            sampler_apply(buf.texture.gl_handle, buf.sampler);
         }
     }
     return 0;
@@ -640,7 +670,7 @@ lua_buffer_set_wrap :: (L: *Lua.lua_State) -> s32 #c_call {
         buf := buffer_get(cast(s64) Lua.luaL_checkinteger(L, 1));
         if buf {
             lua_sampler_set_wrap_from_lua(L, *buf.sampler);
-            if window_has_active() sampler_apply(buf.texture.gl_handle, buf.sampler);
+            sampler_apply(buf.texture.gl_handle, buf.sampler);
         }
     }
     return 0;
@@ -652,7 +682,7 @@ lua_buffer_destroy :: (L: *Lua.lua_State) -> s32 #c_call {
         handle := cast(s64) Lua.luaL_checkinteger(L, 1);
         buf := buffer_get(handle);
         if buf && handle != g_current_target {
-            if window_has_active() buffer_release_texture(buf);
+            buffer_release_texture(buf);
             free(buf);
             g_buffers[handle - 1] = null;
         }
@@ -674,33 +704,15 @@ graphics_end_frame :: () {
 }
 
 graphics_shutdown :: () {
-    has_ctx := window_has_active();
+    context_surface_bind();
     images_shutdown();
-    if has_ctx {
-        Simp.immediate_flush();
-        Simp.immediate_set_texture(null);
-    }
     for buf: g_buffers if buf {
-        if has_ctx Simp.texture_destroy(*buf.texture);
+        Simp.texture_destroy(*buf.texture);
         free(buf);
     }
     array_reset(*g_buffers);
     array_reset(*g_target_stack);
-
-    if has_ctx {
-        shaders_free_all();
-    } else {
-        for entry: g_shaders {
-            free(entry.path);
-            free(entry);
-        }
-        array_reset(*g_shaders);
-        if g_composite {
-            free(g_composite);
-            g_composite = null;
-        }
-        g_active_shader = null;
-    }
+    shaders_free_all();
 }
 
 graphics_bindings_register :: (L: *Lua.lua_State) {
@@ -742,5 +754,7 @@ graphics_bindings_register :: (L: *Lua.lua_State) {
 }
 
 #import "File";
-GL :: #import "GL";
+#import "GL";
+GL :: #import "Linux_Display/GL";
+using GL.gl_procs;
 #load "shared.jai";

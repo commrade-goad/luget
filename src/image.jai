@@ -12,18 +12,18 @@ Sampler :: struct {
 }
 
 gl_wrap :: (mode: Wrap_Mode) -> s32 {
-    if mode == .REPEAT return cast(s32) GL.GL_REPEAT;
-    if mode == .MIRROR return cast(s32) GL.GL_MIRRORED_REPEAT;
-    return cast(s32) GL.GL_CLAMP_TO_EDGE;
+    if mode == .REPEAT return cast(s32) GL_REPEAT;
+    if mode == .MIRROR return cast(s32) GL_MIRRORED_REPEAT;
+    return cast(s32) GL_CLAMP_TO_EDGE;
 }
 
 sampler_apply :: (gl_handle: u32, s: Sampler) {
-    GL.glBindTexture(GL.GL_TEXTURE_2D, gl_handle);
-    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MIN_FILTER, cast(s32) ifx s.linear_min then GL.GL_LINEAR else GL.GL_NEAREST);
-    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_MAG_FILTER, cast(s32) ifx s.linear_mag then GL.GL_LINEAR else GL.GL_NEAREST);
-    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_S, gl_wrap(s.wrap_s));
-    GL.glTexParameteri(GL.GL_TEXTURE_2D, GL.GL_TEXTURE_WRAP_T, gl_wrap(s.wrap_t));
-    GL.glBindTexture(GL.GL_TEXTURE_2D, 0);
+    glBindTexture(GL_TEXTURE_2D, gl_handle);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, cast(s32) ifx s.linear_min then GL_LINEAR else GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, cast(s32) ifx s.linear_mag then GL_LINEAR else GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, gl_wrap(s.wrap_s));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, gl_wrap(s.wrap_t));
+    glBindTexture(GL_TEXTURE_2D, 0);
 }
 
 parse_wrap :: (name: string, fallback: Wrap_Mode) -> Wrap_Mode {
@@ -72,9 +72,7 @@ image_get :: (handle: s64) -> *Image {
 // before the first window exists (in init(), say); null if there is still no window.
 image_texture :: (img: *Image) -> *Simp.Texture {
     if img.uploaded return *img.texture;
-    if !window_has_active() return null;
 
-    Simp.ensure_renderer();
     bitmap: Simp.Bitmap;
     bitmap.data = img.pixels;
     bitmap.width, bitmap.height, bitmap.stride = img.w, img.h, img.w * 4;
@@ -202,9 +200,8 @@ lua_image_destroy :: (L: *Lua.lua_State) -> s32 #c_call {
         handle := cast(s64) Lua.luaL_checkinteger(L, 1);
         img := image_get(handle);
         if img {
-            if img.uploaded && window_has_active() {
+            if img.uploaded {
                 Simp.immediate_flush();
-                Simp.immediate_set_texture(null);
                 Simp.texture_destroy(*img.texture);
             }
             array_free(img.pixels);
@@ -220,7 +217,7 @@ lua_image_set_filter :: (L: *Lua.lua_State) -> s32 #c_call {
         img := image_get(cast(s64) Lua.luaL_checkinteger(L, 1));
         if img {
             lua_sampler_set_filter_from_lua(L, *img.sampler);
-            if img.uploaded && window_has_active() sampler_apply(img.texture.gl_handle, img.sampler);
+            if img.uploaded sampler_apply(img.texture.gl_handle, img.sampler);
         }
     }
     return 0;
@@ -231,21 +228,20 @@ lua_image_set_wrap :: (L: *Lua.lua_State) -> s32 #c_call {
         img := image_get(cast(s64) Lua.luaL_checkinteger(L, 1));
         if img {
             lua_sampler_set_wrap_from_lua(L, *img.sampler);
-            if img.uploaded && window_has_active() sampler_apply(img.texture.gl_handle, img.sampler);
+            if img.uploaded sampler_apply(img.texture.gl_handle, img.sampler);
         }
     }
     return 0;
 }
 
 images_shutdown :: () {
-    has_ctx := window_has_active();
     for g_images if it {
-        if it.uploaded && has_ctx Simp.texture_destroy(*it.texture);
+        if it.uploaded Simp.texture_destroy(*it.texture);
         array_free(it.pixels);
         free(it);
     }
     array_reset(*g_images);
-    if g_white.gl_handle != 0 && has_ctx Simp.texture_destroy(*g_white);
+    Simp.texture_destroy(*g_white);
     g_white = .{};
 }
 
@@ -264,7 +260,6 @@ g_white: Simp.Texture; // 1x1, so a shader that samples diffuse_texture gets whi
 
 white_texture :: () -> *Simp.Texture {
     if g_white.gl_handle == 0 {
-        Simp.ensure_renderer();
         bitmap: Simp.Bitmap;
         Simp.bitmap_alloc(*bitmap, 1, 1, .RGBA8);
         for 0..bitmap.data.count - 1 bitmap.data[it] = 255;
@@ -281,19 +276,14 @@ draw_textured_quad :: (texture: *Simp.Texture, x: float, y: float, w: float, h: 
     entry := ifx g_active_shader then g_active_shader else g_composite;
     if entry.shader.gl_handle == 0 return;
 
-    // `rect_size` changes the shader's uniforms, so what is queued must be drawn first.
-    if entry.rect_size_loc >= 0 {
-        Simp.immediate_flush();
-        GL.gl.glUseProgram(entry.shader.gl_handle);
-        GL.gl.glUniform2f(entry.rect_size_loc, w, h);
-    }
-
-    Simp.immediate_set_texture(texture);
+    // Uniforms belong to the program, so what is queued must be drawn before they change.
+    Simp.immediate_flush();
     Simp.immediate_set_shader(*entry.shader);
+    shader_apply_uniforms(entry, texture, w, h);
     Simp.immediate_quad(
         .{ x, y }, .{ x + w, y }, .{ x + w, y + h }, .{ x, y + h }, tint,
         .{ u0, v0 }, .{ u1, v0 }, .{ u1, v1 }, .{ u0, v1 });
-    if entry.rect_size_loc >= 0 Simp.immediate_flush();
+    Simp.immediate_flush();
 }
 
 lua_table_number_at :: (L: *Lua.lua_State, table: s32, index: s32, fallback: float) -> float {
@@ -385,9 +375,13 @@ g_clip:       [..] Clip_Rect;
 g_clip_saved: [..] [] Clip_Rect;
 
 clip_apply :: () {
+    Simp.immediate_flush();  // Simp.clear_scissor does not, and what is queued belongs under the old clip.
     if g_clip.count == 0 { Simp.clear_scissor(); return; }
     c := g_clip[g_clip.count - 1];
-    Simp.set_scissor(c.x0, c.y0, c.x1, c.y1);
+    scale := target_scale();
+    _, height := Simp.render_target_size();
+    Simp.set_scissor(cast(s32) floor(c.x0 * scale), height - cast(s32) ceil(c.y1 * scale),
+                     cast(s32) ceil(c.x1 * scale), height - cast(s32) floor(c.y0 * scale));
 }
 
 clip_push :: (x: float, y: float, w: float, h: float) {
@@ -432,7 +426,8 @@ clip_reset :: () {
         for g_clip_saved array_free(it);
         g_clip_saved.count = 0;
         g_clip.count = 0;
-        if window_has_active() Simp.clear_scissor();
+        Simp.immediate_flush();
+        Simp.clear_scissor();
     }
 }
 

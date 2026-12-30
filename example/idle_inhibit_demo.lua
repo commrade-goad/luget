@@ -1,39 +1,47 @@
--- Idle tracking (xss.lua) and the org.freedesktop.ScreenSaver inhibit service (idle_inhibit.lua).
+-- Idle notification (the `idle` module) and the org.freedesktop.ScreenSaver inhibit service.
 -- Try:  gdbus call --session -d org.freedesktop.ScreenSaver -o /org/freedesktop/ScreenSaver \
 --         -m org.freedesktop.ScreenSaver.Inhibit demo "testing"       (the lock drops when gdbus exits)
-local xss = require("xss")
+-- Space toggles an inhibitor held by this script.
 local inhibit = require("idle_inhibit")
 
-local state = { idle = 0, status = "starting" }
+state = state or { status = "starting", holders = 0, idle = false }
 local big, small
 
 function init()
     big, small = font.load("sans", { size = 20 }), font.load("sans", { size = 14 })
-    win = window.create({ w = 420, h = 160, title = "idle", ewmh_type = "normal" })
+    state.win = window.create({ w = 420, h = 160, namespace = "luget-idle" })
     local ok, err = inhibit.start{
         on_change = function(active, list) state.holders = #list end,
     }
     state.status = ok and "serving org.freedesktop.ScreenSaver" or ("not serving: " .. tostring(err))
 
-    xss.watch{
-        after = 10, poll = 1,
-        on_idle   = function(s) print(("idle for %.0fs"):format(s)) end,
-        on_active = function()  print("active again") end,
-    }
-    window.wake_in(1)
+    idle.watch(5,
+        function() state.idle = true;  print("idle"); io.stdout:flush(); window.request_redraw() end,
+        function() state.idle = false; print("active again"); io.stdout:flush(); window.request_redraw() end)
 end
 
-function update(dt)
-    xss.update()
+function update()
     inhibit.update()
-    local idle = xss.idle()
-    if idle and math.floor(idle) ~= state.idle then state.idle = math.floor(idle); window.request_redraw() end
+    if state.win:is_key_pressed("space") then
+        if state.held then
+            state.held.release()
+            state.held = nil
+        else
+            state.held = inhibit.hold("demo", "space")
+        end
+    end
+    if state.win:is_key_pressed("escape") then window.quit() end
 end
 
 function render()
-    win:begin_drawing(0.1, 0.11, 0.14, 1)
-    draw.text(big, "idle: " .. state.idle .. " s", 16, 16, "#ffffff")
-    draw.text(small, "inhibitors: " .. (state.holders or 0) .. (inhibit.active() and "  (screen stays on)" or ""), 16, 52, "#9fe0b0")
-    draw.text(small, state.status, 16, 80, "#8890a0")
-    win:end_drawing()
+    local w = state.win
+    w:begin_drawing(0.09, 0.1, 0.13, 1)
+        draw.text(big, state.idle and "idle" or "active", 20, 20, "#e8ecff")
+        draw.text(small, "inhibitors: " .. state.holders, 20, 60, "#9fc4ff")
+        draw.text(small, state.status, 20, 90, "#8fa3cc")
+    w:end_drawing()
+end
+
+function shutdown()
+    inhibit.stop()
 end

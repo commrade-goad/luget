@@ -1,303 +1,42 @@
-g_workspace_dirty:          bool;
-g_workspace_watches_dirty:  bool = true;
-g_workspace_watched:        [..] Window;
+// Workspaces over ext-workspace-v1. Compositors without it report supported = false.
 
-workspace_is_our_window :: (xid: Window) -> bool {
-    for win: g_windows {
-        if win && win.window == xid return true;
-    }
-    return false;
+Workspace :: struct {
+    handle: *ext_workspace_handle_v1;
+    group:  *Workspace_Group;
+    name:   string;
+    coordinates: [..] u32;
+    state:  u32;
 }
 
-// Reads _NET_CLIENT_LIST / _NET_CLIENT_LIST_STACKING into `out`.
-read_x_window_list :: (display: *Display, window: Window, prop_name: string, out: *[..] Window) {
-    atom := XInternAtom(display, temp_c_string(prop_name), 0);
-    data, actual_type, format, count, ok := read_x_property(display, window, atom);
-    if !ok return;
-    defer XFree(data);
-    if format != 32 || count == 0 return;
-
-    values := cast(*s64) data;
-    for i: 0..cast(s64) count - 1 {
-        xid := cast(Window) x_prop_u64(values[i]);
-        if xid != 0 array_add(out, xid);
-    }
+Workspace_Group :: struct {
+    handle: *ext_workspace_group_handle_v1;
+    output: *wl_output;
 }
 
-workspace_ensure_root_watch :: (display: *Display) {
-    if !display return;
-    root := XRootWindow(display, XDefaultScreen(display));
-    attr: XWindowAttributes;
-    if XGetWindowAttributes(display, root, *attr) != 0 {
-        if (attr.your_event_mask & PropertyChangeMask) == 0 {
-            XSelectInput(display, root, attr.your_event_mask | SubstructureNotifyMask | PropertyChangeMask);
-        }
-    } else {
-        XSelectInput(display, root, SubstructureNotifyMask | PropertyChangeMask);
-    }
+g_workspace_dirty: bool;
+
+workspace_attach :: () {
+    ext_workspace_manager_v1_add_listener(app.workspaces, *manager_listener, null);
 }
 
-// Subscribes to PropertyChangeMask on top-level clients (our own windows already select it).
-workspace_refresh_watches :: (display: *Display) {
-    if !display return;
-    root := XRootWindow(display, XDefaultScreen(display));
+// on_workspace_changed(state), once per batch of changes.
+workspace_poll :: (L: *Lua.lua_State) {
+    if !g_workspace_dirty  return;
+    g_workspace_dirty = false;
 
-    desired: [..] Window;
-    desired.allocator = temp;
-    read_x_window_list(display, root, "_NET_CLIENT_LIST", *desired);
-    read_x_window_list(display, root, "_NET_CLIENT_LIST_STACKING", *desired);
-
-    for xid: desired {
-        if xid == root || workspace_is_our_window(xid) continue;
-        if array_find(g_workspace_watched, xid) continue;
-
-        attr: XWindowAttributes;
-        if XGetWindowAttributes(display, xid, *attr) == 0 continue;
-        XSelectInput(display, xid, PropertyChangeMask);
-        array_add(*g_workspace_watched, xid);
-    }
-
-    i := 0;
-    while i < g_workspace_watched.count {
-        if !array_find(desired, g_workspace_watched[i]) {
-            g_workspace_watched[i] = g_workspace_watched[g_workspace_watched.count - 1];
-            g_workspace_watched.count -= 1;
-        } else {
-            i += 1;
-        }
-    }
-    g_workspace_watches_dirty = false;
-}
-
-workspace_note_structure_change :: () {
-    g_workspace_watches_dirty = true;
-}
-
-Workspace_Atoms :: struct {
-    ready: bool;
-    number_of_desktops, current_desktop, desktop_names, client_list, client_list_stacking, active_window, wm_desktop: Atom;
-}
-g_ws_atoms: Workspace_Atoms;
-
-workspace_atoms :: (display: *Display) -> *Workspace_Atoms {
-    if !g_ws_atoms.ready {
-        g_ws_atoms.number_of_desktops   = XInternAtom(display, "_NET_NUMBER_OF_DESKTOPS", 0);
-        g_ws_atoms.current_desktop      = XInternAtom(display, "_NET_CURRENT_DESKTOP", 0);
-        g_ws_atoms.desktop_names        = XInternAtom(display, "_NET_DESKTOP_NAMES", 0);
-        g_ws_atoms.client_list          = XInternAtom(display, "_NET_CLIENT_LIST", 0);
-        g_ws_atoms.client_list_stacking = XInternAtom(display, "_NET_CLIENT_LIST_STACKING", 0);
-        g_ws_atoms.active_window        = XInternAtom(display, "_NET_ACTIVE_WINDOW", 0);
-        g_ws_atoms.wm_desktop           = XInternAtom(display, "_NET_WM_DESKTOP", 0);
-        g_ws_atoms.ready = true;
-    }
-    return *g_ws_atoms;
-}
-
-workspace_handle_property_notify :: (display: *Display, event: XPropertyEvent) {
-    if !display return;
-    a := workspace_atoms(display);
-    root := XRootWindow(display, XDefaultScreen(display));
-
-    if event.window == root {
-        if event.atom == a.number_of_desktops || event.atom == a.current_desktop || event.atom == a.desktop_names ||
-           event.atom == a.client_list || event.atom == a.client_list_stacking || event.atom == a.active_window {
-            g_workspace_dirty = true;
-            if event.atom == a.client_list || event.atom == a.client_list_stacking {
-                g_workspace_watches_dirty = true;
-            }
-        }
-    } else if event.atom == a.wm_desktop {
-        g_workspace_dirty = true; // a client moved between desktops
-    }
-}
-
-workspace_root_u32 :: (display: *Display, root: Window, name: string) -> u32, bool {
-    atom := XInternAtom(display, temp_c_string(name), 0);
-    data, actual_type, format, count, ok := read_x_property(display, root, atom);
-    if !ok return 0, false;
-    defer XFree(data);
-    if format != 32 || count < 1 return 0, false;
-    values := cast(*s64) data;
-    return x_prop_u32(values[0]), true;
-}
-
-lua_push_desktop_value :: (L: *Lua.lua_State, desktop: u32, valid: bool) {
-    if !valid {
-        Lua.lua_pushnil(L);
-    } else if desktop == 0xFFFFFFFF {
-        Lua.lua_pushlstring(L, "all", 3);
-    } else {
-        Lua.lua_pushinteger(L, cast(s64) desktop);
-    }
-}
-
-lua_push_xid_array_table :: (L: *Lua.lua_State, list: [] Window) {
-    Lua.lua_createtable(L, cast(s32) list.count, 0);
-    for xid, idx: list {
-        Lua.lua_pushinteger(L, cast(s64) xid);
-        Lua.lua_rawseti(L, -2, cast(s32) (idx + 1));
-    }
-}
-
-lua_push_workspace_state_table :: (L: *Lua.lua_State) {
-    display := ensure_x_display();
-    if !display {
-        Lua.lua_createtable(L, 0, 0);
+    Lua.lua_getglobal(L, "on_workspace_changed");
+    if !Lua.lua_isfunction(L, -1) {
+        Lua.lua_pop(L, 1);
         return;
     }
-    workspace_ensure_root_watch(display);
-    if g_workspace_watches_dirty workspace_refresh_watches(display);
-
-    root := XRootWindow(display, XDefaultScreen(display));
-
-    number, has_number   := workspace_root_u32(display, root, "_NET_NUMBER_OF_DESKTOPS");
-    current, has_current := workspace_root_u32(display, root, "_NET_CURRENT_DESKTOP");
-    active, has_active   := workspace_root_u32(display, root, "_NET_ACTIVE_WINDOW");
-
-    client_list: [..] Window;
-    client_list.allocator = temp;
-    stacking_list: [..] Window;
-    stacking_list.allocator = temp;
-    read_x_window_list(display, root, "_NET_CLIENT_LIST", *client_list);
-    read_x_window_list(display, root, "_NET_CLIENT_LIST_STACKING", *stacking_list);
-
-    all_clients: [..] Window;
-    all_clients.allocator = temp;
-    for xid: client_list array_add(*all_clients, xid);
-    for xid: stacking_list {
-        if !array_find(all_clients, xid) array_add(*all_clients, xid);
+    push_workspace_state(L, "");
+    if Lua.lua_pcall(L, 1, 0, 0) != Lua.LUA_OK {
+        err := copy_string(Lua.to_string(L, -1),, temp);
+        Lua.lua_pop(L, 1);
+        log_error("on_workspace_changed: %\n", err);
+        error_set("on_workspace_changed", err);
     }
-
-    Lua.lua_createtable(L, 0, 18);
-
-    names_atom := XInternAtom(display, "_NET_DESKTOP_NAMES", 0);
-    names_data, names_type, names_format, names_count, names_ok := read_x_property(display, root, names_atom);
-    names_len: s32 = 0;
-    Lua.lua_createtable(L, 0, 0);
-    if names_ok {
-        defer XFree(names_data);
-        if names_format == 8 && names_count > 0 {
-            start: u64 = 0;
-            i: u64 = 0;
-            idx: s32 = 0;
-            while true {
-                if i == names_count || names_data[i] == 0 {
-                    if i < names_count || i > start {
-                        idx += 1;
-                        Lua.lua_pushlstring(L, cast(*u8) (names_data + start), i - start);
-                        Lua.lua_rawseti(L, -2, idx);
-                    }
-                    start = i + 1;
-                }
-                if i == names_count break;
-                i += 1;
-            }
-            names_len = idx;
-        }
-    }
-    Lua.lua_pushvalue(L, -1);
-    Lua.set_field(L, -3, "names");
-    Lua.set_field(L, -2, "desktop_names");
-
-    actual_number  := ifx has_number then number else cast(u32) names_len;
-    actual_current := ifx has_current then current else cast(u32) 0;
-    actual_active  := ifx has_active then active else cast(u32) 0;
-
-    push_ints :: (L: *Lua.lua_State, value: s64, names: [] string) {
-        for names {
-            Lua.lua_pushinteger(L, value);
-            Lua.set_field(L, -2, it);
-        }
-    }
-
-    push_ints(L, cast(s64) actual_number,  .[ "number", "count", "number_of_desktops" ]);
-    push_ints(L, cast(s64) actual_current, .[ "current", "current_desktop" ]);
-    push_ints(L, cast(s64) actual_active,  .[ "active", "active_window" ]);
-
-    lua_push_xid_array_table(L, client_list);
-    Lua.set_field(L, -2, "client_list");
-
-    lua_push_xid_array_table(L, stacking_list);
-    Lua.lua_pushvalue(L, -1);
-    Lua.set_field(L, -3, "stacking");
-    Lua.set_field(L, -2, "client_list_stacking");
-
-    Client_Desktop :: struct { desktop: u32; valid: bool; }
-    desktops: [..] Client_Desktop;
-    desktops.allocator = temp;
-    for xid: all_clients {
-        d, ok := get_x_window_desktop(display, xid);
-        array_add(*desktops, .{ d, ok });
-    }
-
-    // Per-client desktop values: array clients = { { window = xid, desktop = n | "all" }, ... }
-    Lua.lua_createtable(L, cast(s32) all_clients.count, 0);
-    for xid, idx: all_clients {
-        desktop, has_desktop := desktops[idx].desktop, desktops[idx].valid;
-        Lua.lua_createtable(L, 0, 2);
-        Lua.lua_pushinteger(L, cast(s64) xid);
-        Lua.set_field(L, -2, "window");
-        lua_push_desktop_value(L, desktop, has_desktop);
-        Lua.set_field(L, -2, "desktop");
-        Lua.lua_rawseti(L, -2, cast(s32) (idx + 1));
-    }
-    Lua.set_field(L, -2, "clients");
-
-    // Map form: client_desktops[xid] = n | "all" | nil
-    Lua.lua_createtable(L, 0, cast(s32) all_clients.count);
-    for xid, idx: all_clients {
-        desktop, has_desktop := desktops[idx].desktop, desktops[idx].valid;
-        Lua.lua_pushinteger(L, cast(s64) xid);
-        lua_push_desktop_value(L, desktop, has_desktop);
-        Lua.lua_settable(L, -3);
-    }
-    Lua.set_field(L, -2, "client_desktops");
-}
-
-// workspace.state() -> { number, current, names, client_list, client_list_stacking,
-//                        active_window, clients, client_desktops, ... }
-lua_workspace_state :: (L: *Lua.lua_State) -> s32 #c_call {
-    push_context {
-        lua_push_workspace_state_table(L);
-    }
-    return 1;
-}
-
-// workspace.switch(index) / workspace.set_current(index) -- 0-based desktop index
-lua_workspace_switch :: (L: *Lua.lua_State) -> s32 #c_call {
-    push_context {
-        index := Lua.luaL_checkinteger(L, 1);
-        if index < 0 || index > 0xFFFFFFFE {
-            log_error("workspace.switch: desktop index out of range: %\n", index);
-            return 0;
-        }
-        display := ensure_x_display();
-        if !display return 0;
-        workspace_ensure_root_watch(display);
-        root := XRootWindow(display, XDefaultScreen(display));
-        atom := XInternAtom(display, "_NET_CURRENT_DESKTOP", 0);
-
-        event: XEvent;
-        event.xclient.type         = ClientMessage;
-        event.xclient.serial       = 0;
-        event.xclient.send_event   = 1;
-        event.xclient.display      = display;
-        event.xclient.window       = root;
-        event.xclient.message_type = atom;
-        event.xclient.format       = 32;
-        event.xclient.data.l[0]    = u32_as_s32(cast(u32) index);
-        event.xclient.data.l[1]    = cast(s32) CurrentTime;
-        event.xclient.data.l[2]    = 0;
-        event.xclient.data.l[3]    = 0;
-        event.xclient.data.l[4]    = 0;
-
-        XSendEvent(
-            display, root, 0,
-            SubstructureRedirectMask | SubstructureNotifyMask,
-            *event);
-        XFlush(display);
-    }
-    return 0;
+    g_redraw = true;
 }
 
 workspace_bindings_register :: (L: *Lua.lua_State) {
@@ -308,38 +47,192 @@ workspace_bindings_register :: (L: *Lua.lua_State) {
     ]);
 }
 
-workspace_poll :: (L: *Lua.lua_State) {
-    display := x_global_display;
-    if !display return;
-
-    Lua.lua_getglobal(L, "on_workspace_changed");
-    if !Lua.lua_isfunction(L, -1) {
-        Lua.lua_pop(L, 1);
-        g_workspace_dirty = false;
-        return;
-    }
-
-    if g_workspace_watches_dirty {
-        workspace_ensure_root_watch(display);
-        workspace_refresh_watches(display);
-    }
-
-    if g_workspace_dirty {
-        g_workspace_dirty = false;
-        lua_push_workspace_state_table(L);
-        if Lua.lua_pcall(L, 1, 0, 0) != Lua.LUA_OK {
-            err := copy_string(Lua.to_string(L, -1),, temp);
-            Lua.lua_pop(L, 1);
-            log_error("on_workspace_changed: %\n", err);
-            error_set("on_workspace_changed", err);
+workspace_listeners_init :: () {
+    manager_listener.workspace_group = (data: *void, self: *ext_workspace_manager_v1, handle: *ext_workspace_group_handle_v1) #c_call {
+        push_context {
+            group := New(Workspace_Group);
+            group.handle = handle;
+            array_add(*groups, group);
+            ext_workspace_group_handle_v1_add_listener(handle, *group_listener, group);
         }
-        g_redraw = true;
-    } else {
-        Lua.lua_pop(L, 1);
+    };
+    manager_listener.workspace = (data: *void, self: *ext_workspace_manager_v1, handle: *ext_workspace_handle_v1) #c_call {
+        push_context {
+            workspace := New(Workspace);
+            workspace.handle = handle;
+            array_add(*workspaces, workspace);
+            ext_workspace_handle_v1_add_listener(handle, *handle_listener, workspace);
+        }
+    };
+    manager_listener.done = (data: *void, self: *ext_workspace_manager_v1) #c_call {
+        g_workspace_dirty = true;
+    };
+    manager_listener.finished = (data: *void, self: *ext_workspace_manager_v1) #c_call {
+        push_context {
+            ext_workspace_manager_v1_destroy(self);
+            app.workspaces = null;
+        }
+    };
+
+    group_listener.output_enter = (data: *void, self: *ext_workspace_group_handle_v1, output: *wl_output) #c_call {
+        (cast(*Workspace_Group) data).output = output;
+    };
+    group_listener.output_leave = (data: *void, self: *ext_workspace_group_handle_v1, output: *wl_output) #c_call {
+        group := cast(*Workspace_Group) data;
+        if group.output == output  group.output = null;
+    };
+    group_listener.workspace_enter = (data: *void, self: *ext_workspace_group_handle_v1, handle: *ext_workspace_handle_v1) #c_call {
+        push_context {
+            for workspaces  if it.handle == handle  it.group = cast(*Workspace_Group) data;
+        }
+    };
+    group_listener.workspace_leave = (data: *void, self: *ext_workspace_group_handle_v1, handle: *ext_workspace_handle_v1) #c_call {
+        push_context {
+            for workspaces  if it.handle == handle && it.group == data  it.group = null;
+        }
+    };
+    group_listener.removed = (data: *void, self: *ext_workspace_group_handle_v1) #c_call {
+        push_context {
+            group := cast(*Workspace_Group) data;
+            for workspaces  if it.group == group  it.group = null;
+            array_ordered_remove_by_value(*groups, group);
+            ext_workspace_group_handle_v1_destroy(self);
+            free(group);
+        }
+    };
+
+    handle_listener.name = (data: *void, self: *ext_workspace_handle_v1, name: *u8) #c_call {
+        push_context {
+            workspace := cast(*Workspace) data;
+            free(workspace.name);
+            workspace.name = copy_string(to_string(name));
+        }
+    };
+    handle_listener.coordinates = (data: *void, self: *ext_workspace_handle_v1, coordinates: *wl_array) #c_call {
+        push_context {
+            workspace := cast(*Workspace) data;
+            array_reset_keeping_memory(*workspace.coordinates);
+            values := cast(*u32) coordinates.data;
+            for 0..cast(s64) (coordinates.size / 4) - 1  array_add(*workspace.coordinates, values[it]);
+        }
+    };
+    handle_listener.state = (data: *void, self: *ext_workspace_handle_v1, state: u32) #c_call {
+        (cast(*Workspace) data).state = state;
+    };
+    handle_listener.removed = (data: *void, self: *ext_workspace_handle_v1) #c_call {
+        push_context {
+            workspace := cast(*Workspace) data;
+            array_ordered_remove_by_value(*workspaces, workspace);
+            ext_workspace_handle_v1_destroy(self);
+            free(workspace.name);
+            array_free(workspace.coordinates);
+            free(workspace);
+        }
+    };
+}
+
+#scope_file
+
+manager_listener: ext_workspace_manager_v1_listener;
+group_listener:   ext_workspace_group_handle_v1_listener;
+handle_listener:  ext_workspace_handle_v1_listener;
+
+workspaces: [..] *Workspace;
+groups:     [..] *Workspace_Group;
+
+monitor_name_of :: (workspace: *Workspace) -> string {
+    if !workspace.group  return "";
+    output := output_by_proxy(workspace.group.output);
+    return ifx output then output.name else "";
+}
+
+// In the compositor's order: by coordinates where it gives them, by arrival otherwise.
+// `monitor` keeps only that monitor's; "" keeps all.
+workspaces_on :: (monitor: string) -> [] *Workspace {
+    list: [..] *Workspace;
+    list.allocator = temporary_allocator;
+    for workspaces  if !monitor || monitor_name_of(it) == monitor  array_add(*list, it);
+
+    comes_before :: (a: *Workspace, b: *Workspace) -> bool {
+        count := min(a.coordinates.count, b.coordinates.count);
+        // Listed x first; the last one varies slowest.
+        for < 0..count - 1  if a.coordinates[it] != b.coordinates[it]  return a.coordinates[it] < b.coordinates[it];
+        return false;
+    }
+    for i: 1..list.count - 1 {
+        j := i;
+        while j > 0 && comes_before(list[j], list[j - 1]) {
+            list[j], list[j - 1] = list[j - 1], list[j];
+            j -= 1;
+        }
+    }
+    return list;
+}
+
+push_workspace_state :: (L: *Lua.lua_State, monitor: string) {
+    list := workspaces_on(monitor);
+    Lua.lua_createtable(L, 0, 8);
+    Lua.push_bool(L, app.workspaces != null);      Lua.set_field(L, -2, "supported");
+    Lua.lua_pushinteger(L, list.count);            Lua.set_field(L, -2, "number");
+    Lua.lua_pushinteger(L, list.count);            Lua.set_field(L, -2, "count");
+
+    Lua.lua_createtable(L, cast(s32) list.count, 0);
+    for list {
+        lua_push_string(L, it.name);
+        Lua.lua_rawseti(L, -2, cast(s32) it_index + 1);
+    }
+    Lua.set_field(L, -2, "names");
+
+    current := -1;
+    Lua.lua_createtable(L, cast(s32) list.count, 0);
+    for list {
+        active := (it.state & EXT_WORKSPACE_HANDLE_V1_STATE_ACTIVE) != 0;
+        if active && current < 0  current = it_index;
+        Lua.lua_createtable(L, 0, 6);
+        Lua.lua_pushinteger(L, it_index);          Lua.set_field(L, -2, "index");
+        lua_push_string(L, it.name);               Lua.set_field(L, -2, "name");
+        lua_push_string(L, monitor_name_of(it));   Lua.set_field(L, -2, "monitor");
+        Lua.push_bool(L, active);                  Lua.set_field(L, -2, "active");
+        Lua.push_bool(L, (it.state & EXT_WORKSPACE_HANDLE_V1_STATE_URGENT) != 0);  Lua.set_field(L, -2, "urgent");
+        Lua.push_bool(L, (it.state & EXT_WORKSPACE_HANDLE_V1_STATE_HIDDEN) != 0);  Lua.set_field(L, -2, "hidden");
+        Lua.lua_rawseti(L, -2, cast(s32) it_index + 1);
+    }
+    Lua.set_field(L, -2, "workspaces");
+
+    if current >= 0 {
+        Lua.lua_pushinteger(L, current);           Lua.set_field(L, -2, "current");
     }
 }
 
-#import "Basic";
-#import "String";
-#import "X11";
-#import "luajit";
+// workspace.state(monitor_name?) -> { supported, number, current, names,
+//     workspaces = { { index, name, monitor, active, urgent, hidden }, ... } }
+// Indices are 0-based; `current` is nil when nothing is active.
+lua_workspace_state :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        monitor := ifx Lua.lua_type(L, 1) == LUA_T_STRING then Lua.to_string(L, 1) else "";
+        push_workspace_state(L, monitor);
+    }
+    return 1;
+}
+
+// workspace.switch(index | name, monitor_name?) -> bool
+lua_workspace_switch :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        monitor := ifx Lua.lua_type(L, 2) == LUA_T_STRING then Lua.to_string(L, 2) else "";
+        list := workspaces_on(monitor);
+        target: *Workspace;
+        if Lua.lua_type(L, 1) == LUA_T_STRING {
+            name := Lua.to_string(L, 1);
+            for list  if it.name == name { target = it; break; }
+        } else {
+            index := Lua.luaL_checkinteger(L, 1);
+            if index >= 0 && index < list.count  target = list[index];
+        }
+        if target && app.workspaces {
+            ext_workspace_handle_v1_activate(target.handle);
+            ext_workspace_manager_v1_commit(app.workspaces);
+        }
+        Lua.push_bool(L, target != null);
+    }
+    return 1;
+}

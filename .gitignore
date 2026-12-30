@@ -1,1 +1,4 @@
 luget
+build/
+modules/Wayland/bindings.jai
+modules/Wayland/bindings.stamp

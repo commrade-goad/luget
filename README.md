@@ -5,6 +5,19 @@
 _Some screenshot:_
 ![example rikka-wall config - Popup/overlay mode](./.github/overlay.png)
 
+
+> **Wayland branch, work in progress.** X11 is gone. Parts 0 to 2 are done (bindings, layer
+> surfaces with EGL, Simp); Lua scripts come back in part 3, and `LUA_API.md` still describes X11.
+>
+>     jacket jaic first.jai            # add `- bindings` to regenerate the protocol bindings
+>     ./build/luget                    # demo bar on every monitor
+>     ./build/luget --image icon.png
+>     ./build/luget --globals
+>
+> Needs `wayland-client`, `wayland-egl`, `EGL`, `wayland-scanner` and `wayland-protocols` (for
+> their XML), FreeType, and a compositor with wlr-layer-shell.
+> `modules/Simp` and `modules/Linux_Display` hold code from the Focus editor, which is GPL-3.
+
 ## Features
 
 - Create windows, inspect monitors, and handle keyboard and mouse input.
