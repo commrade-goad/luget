@@ -907,7 +907,6 @@ backend_create_render_target :: (texture: *Texture) {
     glGenTextures(1, *texture.gl_handle);
     glBindTexture(GL_TEXTURE_2D, texture.gl_handle);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, xx texture.width, xx texture.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);  // This has no mipmaps.
 }
 
 backend_set_render_target :: (texture: *Texture) {

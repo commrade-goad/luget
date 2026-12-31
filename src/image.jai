@@ -4,9 +4,15 @@ Wrap_Mode :: enum u8 {
     MIRROR;
 }
 
+Sampler_Filter :: enum u8 {
+    NEAREST;
+    LINEAR;
+    TRILINEAR;
+}
+
 Sampler :: struct {
-    linear_min: bool = true;
-    linear_mag: bool = true;
+    min_filter: Sampler_Filter = .LINEAR;
+    mag_filter: Sampler_Filter = .LINEAR;
     wrap_s:     Wrap_Mode = .CLAMP;
     wrap_t:     Wrap_Mode = .CLAMP;
 }
@@ -17,13 +23,37 @@ gl_wrap :: (mode: Wrap_Mode) -> s32 {
     return cast(s32) GL_CLAMP_TO_EDGE;
 }
 
+gl_filter :: (filter: Sampler_Filter, minification: bool) -> s32 {
+    if filter == .NEAREST return cast(s32) GL_NEAREST;
+    if filter == .TRILINEAR && minification return cast(s32) GL_LINEAR_MIPMAP_LINEAR;
+    return cast(s32) GL_LINEAR;
+}
+
 sampler_apply :: (gl_handle: u32, s: Sampler) {
     glBindTexture(GL_TEXTURE_2D, gl_handle);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, cast(s32) ifx s.linear_min then GL_LINEAR else GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, cast(s32) ifx s.linear_mag then GL_LINEAR else GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gl_filter(s.min_filter, true));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gl_filter(s.mag_filter, false));
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, gl_wrap(s.wrap_s));
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, gl_wrap(s.wrap_t));
     glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+sampler_generate_mipmaps :: (gl_handle: u32) {
+    old_active: GLint;
+    glGetIntegerv(GL_ACTIVE_TEXTURE, *old_active);
+    glActiveTexture(GL_TEXTURE0);
+
+    old_texture: GLuint;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, xx *old_texture);
+    glBindTexture(GL_TEXTURE_2D, gl_handle);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, old_texture);
+
+    glActiveTexture(cast(GLenum) old_active);
+}
+
+sampler_generate_mipmaps_if_needed :: (gl_handle: u32, s: Sampler) {
+    if s.min_filter == .TRILINEAR sampler_generate_mipmaps(gl_handle);
 }
 
 parse_wrap :: (name: string, fallback: Wrap_Mode) -> Wrap_Mode {
@@ -34,12 +64,24 @@ parse_wrap :: (name: string, fallback: Wrap_Mode) -> Wrap_Mode {
     return fallback;
 }
 
-// set_filter(handle, "nearest"|"linear" [, mag])  (minification first; magnification defaults to the same)
+sampler_filter_from_string :: (name: string, allow_trilinear: bool) -> Sampler_Filter {
+    if name == "nearest" return .NEAREST;
+    if name == "linear" return .LINEAR;
+    if name == "trilinear" && allow_trilinear return .TRILINEAR;
+    if allow_trilinear log_error("unknown minification filter '%' (nearest, linear or trilinear)\n", name);
+    else                log_error("unknown magnification filter '%' (nearest or linear)\n", name);
+    return .LINEAR;
+}
+
+// set_filter(handle, "nearest"|"linear"|"trilinear" [, mag]) (minification first)
 lua_sampler_set_filter_from_lua :: (L: *Lua.lua_State, s: *Sampler) {
     min_name := Lua.check_string(L, 2);
-    mag_name := ifx Lua.lua_type(L, 3) == LUA_T_STRING then Lua.to_string(L, 3) else min_name;
-    s.linear_min = min_name != "nearest";
-    s.linear_mag = mag_name != "nearest";
+    s.min_filter = sampler_filter_from_string(min_name, true);
+    if Lua.lua_type(L, 3) == LUA_T_STRING {
+        s.mag_filter = sampler_filter_from_string(Lua.to_string(L, 3), false);
+    } else {
+        s.mag_filter = ifx s.min_filter == .TRILINEAR then .LINEAR else s.min_filter;
+    }
 }
 
 // set_wrap(handle, "clamp"|"repeat"|"mirror" [, t])  (S axis first; T defaults to the same)
@@ -82,6 +124,7 @@ image_texture :: (img: *Image) -> *Simp.Texture {
         return null;
     }
     sampler_apply(img.texture.gl_handle, img.sampler);
+    sampler_generate_mipmaps_if_needed(img.texture.gl_handle, img.sampler);
     array_free(img.pixels);
     img.pixels = .[];
     img.uploaded = true;
@@ -125,8 +168,8 @@ image_fill :: (img: *Image, src: *u8, stride: s64, channels: int, straight_alpha
 lua_image_options :: (L: *Lua.lua_State, index: s32, img: *Image) {
     if Lua.lua_type(L, index) != LUA_T_TABLE return;
     filter := opt_table_string(L, index, "filter", "linear");
-    img.sampler.linear_min = filter != "nearest";
-    img.sampler.linear_mag = filter != "nearest";
+    img.sampler.min_filter = sampler_filter_from_string(filter, true);
+    img.sampler.mag_filter = ifx img.sampler.min_filter == .TRILINEAR then .LINEAR else img.sampler.min_filter;
     wrap := opt_table_string(L, index, "wrap", "clamp");
     img.sampler.wrap_s = parse_wrap(wrap, .CLAMP);
     img.sampler.wrap_t = img.sampler.wrap_s;
@@ -217,7 +260,10 @@ lua_image_set_filter :: (L: *Lua.lua_State) -> s32 #c_call {
         img := image_get(cast(s64) Lua.luaL_checkinteger(L, 1));
         if img {
             lua_sampler_set_filter_from_lua(L, *img.sampler);
-            if img.uploaded sampler_apply(img.texture.gl_handle, img.sampler);
+            if img.uploaded {
+                sampler_apply(img.texture.gl_handle, img.sampler);
+                sampler_generate_mipmaps_if_needed(img.texture.gl_handle, img.sampler);
+            }
         }
     }
     return 0;

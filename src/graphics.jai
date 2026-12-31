@@ -518,6 +518,7 @@ buffer_make_texture :: (buf: *Buffer, w: s32, h: s32) -> bool {
     previous := g_current_target;
     Simp.set_render_target(*buf.texture);
     Simp.clear_render_target(0, 0, 0, 0);
+    sampler_generate_mipmaps_if_needed(buf.texture.gl_handle, buf.sampler);
     buffer_target_apply(previous);
     return true;
 }
@@ -610,6 +611,8 @@ lua_buffer_begin :: (L: *Lua.lua_State) -> s32 #c_call {
 buffer_finish :: () {
     Simp.immediate_flush();
     if g_target_stack.count == 0 return;
+    buf := buffer_get(g_current_target);
+    if buf sampler_generate_mipmaps_if_needed(buf.texture.gl_handle, buf.sampler);
     previous := g_target_stack[g_target_stack.count - 1];
     g_target_stack.count -= 1;
     buffer_target_apply(previous);
@@ -653,13 +656,14 @@ lua_buffer_draw :: (L: *Lua.lua_State) -> s32 #c_call {
     return 0;
 }
 
-// buffer.set_filter(buf, "nearest"|"linear" [, mag])   buffer.set_wrap(buf, "clamp"|"repeat"|"mirror" [, t])
+// buffer.set_filter(buf, "nearest"|"linear"|"trilinear" [, mag])   buffer.set_wrap(buf, "clamp"|"repeat"|"mirror" [, t])
 lua_buffer_set_filter :: (L: *Lua.lua_State) -> s32 #c_call {
     push_context {
         buf := buffer_get(cast(s64) Lua.luaL_checkinteger(L, 1));
         if buf {
             lua_sampler_set_filter_from_lua(L, *buf.sampler);
             sampler_apply(buf.texture.gl_handle, buf.sampler);
+            sampler_generate_mipmaps_if_needed(buf.texture.gl_handle, buf.sampler);
         }
     }
     return 0;

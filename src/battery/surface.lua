@@ -18,6 +18,11 @@ function Surface:resize(w, h)
     buffer.resize(self.buf, w, h)
 end
 
+function Surface:set_filter(min_mode, mag_mode)
+    if self.buf then buffer.set_filter(self.buf, min_mode, mag_mode) end
+    return self
+end
+
 -- Store uniform values; flushed right before drawing.
 -- The final argument may be a kind string: "int", "float", "vec2", "vec3", "vec4", "texture".
 -- e.g. card:set("u_count", 3, "int") or card:set("u_tex", other_surface, "texture")

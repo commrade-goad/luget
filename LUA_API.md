@@ -913,7 +913,7 @@ Loads and decodes an image file via Simp's bitmap loader.
 
 | Key | Type | Default | Accepted values |
 | --- | --- | --- | --- |
-| `filter` | string | `"linear"` | `"nearest"` gives nearest; any other string gives linear. |
+| `filter` | string | `"linear"` | `"nearest"`, `"linear"`, or `"trilinear"`. Trilinear uses generated mipmaps when minifying; magnification stays linear. Unknown values log an error and use linear. |
 | `wrap` | string | `"clamp"` | `"clamp"`, `"repeat"`, `"mirror"`. Unknown logs an error and falls back to clamp. |
 
 - Success: returns three values: integer handle, pixel width, pixel height.
@@ -947,10 +947,14 @@ destroy/invalid handles are harmless no-ops.
 
 Sets magnification/minification filter on an image. No return.
 
-- `min_mode`: required string for a valid handle; `"nearest"` -> nearest, any
-  other string -> linear.
-- `mag_mode`: optional string; defaults to the same mode as `min_mode`. If not
-  a string/omitted, same as min.
+- `min_mode`: required string for a valid handle; `"nearest"`, `"linear"`, or
+  `"trilinear"` selects nearest, linear, or trilinear minification.
+- `mag_mode`: optional `"nearest"` or `"linear"`; defaults to `min_mode`, except
+  `"trilinear"` defaults to linear magnification. Trilinear magnification is not
+  supported.
+- Trilinear filtering generates and samples mipmaps, reducing aliasing when
+  images are drawn smaller than their source dimensions. Linear filtering is
+  usually smoother when enlarging images.
 - Applies immediately if the image is already uploaded; otherwise stored for
   upload time. Invalid handle does nothing.
 
@@ -1086,7 +1090,7 @@ does nothing.
 
 Same accepted values and semantics as `image.set_filter` / `image.set_wrap`
 (handle is a buffer; applies immediately when a window/GL context is active).
-No return.
+Trilinear mipmaps are regenerated after each completed buffer draw. No return.
 
 ---
 
@@ -1114,6 +1118,11 @@ Object fields: `w`, `h`, `buf` (buffer handle), `shader` (shader handle or nil),
 failed (for example if no window exists), so create a window first in `init()`.
 
 Methods:
+
+#### `surface:set_filter(min_mode, mag_mode?)`
+
+Sets the underlying buffer's filtering and returns `self` for chaining. Accepts
+the same modes as `buffer.set_filter`, including `"trilinear"`.
 
 #### `surface:resize(w, h)`
 
