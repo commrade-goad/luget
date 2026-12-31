@@ -17,6 +17,7 @@ Surface :: struct {
     width, height: s32;      // Logical size.
     scale: float = 1;
     configured, closed: bool;
+    opaque_w, opaque_h: s32; // size the opaque region was set for
 }
 
 default_scale :: () -> float {
@@ -178,6 +179,15 @@ surface_bind :: (win: *CWindow) {
     else                 wl_surface_set_buffer_scale(surface.wl, cast(s32) surface.scale);
 
     target_window(*surface.window, surface.scale);
+
+    // Lets the compositor skip blending, and drawing what is underneath. Takes effect with the commit.
+    if win.opaque && (surface.opaque_w != surface.width || surface.opaque_h != surface.height) {
+        region := wl_compositor_create_region(app.compositor);
+        wl_region_add(region, 0, 0, surface.width, surface.height);
+        wl_surface_set_opaque_region(surface.wl, region);
+        wl_region_destroy(region);
+        surface.opaque_w, surface.opaque_h = surface.width, surface.height;
+    }
 }
 
 surface_commit_frame :: (win: *CWindow) {

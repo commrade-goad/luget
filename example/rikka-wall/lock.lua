@@ -228,10 +228,12 @@ end
 
 local function draw_lock_view(view)
     local target_window = view.win
+    if not target_window:begin_drawing(1, 1, 1, 1) then return end
     local frame = widgets.begin_frame(view)
-    if not frame then return end
-
-    target_window:begin_drawing(1, 1, 1, 1)
+    if not frame then
+        target_window:end_drawing()
+        return
+    end
     local below_scene_text_y = scene.draw_back_layer(frame)
     scene.draw_front_layer(frame)
     widgets.draw(below_scene_text_y, { show_workspaces = false, show_tray = false })
@@ -259,6 +261,8 @@ local function create_lock_views()
             monitor = monitor_info.name,
             layer = "lock",
             coords = "pixels",
+            redraw_on_motion = false,
+            opaque = true,
         })
         if lock_window then
             lock_window:set_cursor("default")

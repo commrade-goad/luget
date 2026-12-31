@@ -139,7 +139,14 @@ loop_wait :: (seconds: float64) -> bool {
 loop_timeout :: (now: float64, next_frame: float64, fallback_poll: bool) -> float64 {
     timeout: float64 = 3600.0;
     // With every window waiting for its frame callback there is nothing to draw until one comes.
-    if (g_animating || g_redraw) && windows_can_draw() timeout = next_frame - now;
+    if g_animating || g_redraw {
+        if windows_can_draw() {
+            timeout = next_frame - now;
+        } else {
+            // Ready windows that are only waiting for their own fps.
+            for g_windows if it && !it.quit && surface_ready(it)  timeout = min(timeout, it.next_frame - now);
+        }
+    }
     if g_wake_at >= 0 timeout = min(timeout, g_wake_at - now);
     job_wake := jobs_next_wake();
     if job_wake >= 0 timeout = min(timeout, job_wake - now);
@@ -149,15 +156,37 @@ loop_timeout :: (now: float64, next_frame: float64, fallback_poll: bool) -> floa
     return max(timeout, 0);
 }
 
+window_fps :: (win: *CWindow) -> s64 {
+    return ifx win.fps >= 0 then win.fps else g_target_fps;
+}
+
+// Input is shown at once, whatever the fps. The slack covers timer rounding.
+window_due :: (win: *CWindow, now: float64) -> bool {
+    return window_fps(win) <= 0 || now >= win.next_frame - 0.003 || has_input_edges(win.input);
+}
+
+// The loop runs as fast as its fastest window on screen; 0 is unlimited.
+loop_interval :: () -> float64 {
+    fastest: s64 = -1;
+    for g_windows if it && !it.quit && it.surface {
+        rate := window_fps(it);
+        if rate <= 0 return 0;
+        fastest = max(fastest, rate);
+    }
+    if fastest < 0 fastest = g_target_fps;
+    return ifx fastest > 0 then 1.0 / cast(float64) fastest else 0.0;
+}
+
 windows_can_draw :: () -> bool {
     // The window in use is on screen, so its frame callback is coming: wait for it. Drawing now,
     // because some other (idle, or covered) window is ready, would throw that window's frame away.
     for g_windows if it && !it.quit && (it.input.hovered || it.input.focused) {
         if it.surface && it.surface.callback return false;
     }
+    now := seconds_since_init();
     any := false;
     for g_windows if it && !it.quit {
-        if surface_ready(it) return true;
+        if surface_ready(it) && window_due(it, now) return true;
         any = true;
     }
     return !any; // without windows the script's render() still runs

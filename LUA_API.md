@@ -261,7 +261,9 @@ monitor does not exist.
 | `monitor` | number, string, or table | compositor's choice | 1-based index, output name such as `"eDP-1"`, `"primary"`, or a table from `monitor.get_all()`. |
 | `fullscreen` | boolean | `false` | Anchor all edges, cover the whole monitor, ignore other bars. |
 | `namespace` | string | `title`, else `"luget"` | Name the compositor sees, for its rules. |
-| `fps` | number | unchanged (60) | Sets the **global** target FPS. |
+| `fps` | number | `window.set_fps` (60) | This window's frame limit, `0` for none. |
+| `redraw_on_motion` | boolean | `true` | `false`: pointer motion alone does not redraw (dragging still does). Call `window.request_redraw()` from `update()` when what you show changes. |
+| `opaque` | boolean | `false` | Promise that every pixel is solid, so the compositor need not blend or draw what is underneath. |
 | `coords` | string | `"pixels"` | `"pixels"` or `"normalized"`. |
 | `cursor` | string | default arrow | See [Cursor shape names](#cursor-shape-names). |
 | `input` | boolean | `true` | `false` lets clicks pass through. |
@@ -284,7 +286,7 @@ monitor gets one; otherwise only the one named. Returns `nil` if none was create
 
 ### `window.set_fps(fps)`
 
-Sets the global target FPS (integer). No return. `fps <= 0` results in a zero
+Sets the default frame limit (integer) for windows without their own `fps`. No return. `fps <= 0` results in a zero
 frame interval (render whenever the loop wakes), useful for uncapped behavior.
 
 ### `window.get_fps() -> integer`
@@ -360,9 +362,20 @@ closes it.
 
 #### `win:begin_drawing([r, g, b, a])`
 
-Makes this window the drawing target. With arguments it also clears, missing
+Returns `false` when the window cannot show a frame now (the compositor is not ready
+for one, it is too early for its `fps`, or it is closed). You can then skip the drawing
+and `end_drawing()`; `render()` runs again when it can. Makes this window the drawing target. With arguments it also clears, missing
 components being `0`. An alpha below `1` gives a see-through window. Does nothing
 for a closed window.
+
+#### `win:set_fps(fps_or_nil)` / `win:get_fps() -> number`
+
+This window's frame limit; `nil` follows `window.set_fps` again. The loop runs as fast
+as the fastest window on screen. Frames answering a click or key are not held back.
+
+#### `win:set_redraw_on_motion(bool)`
+
+See `redraw_on_motion` in `window.create`.
 
 #### `win:clear([r, g, b, a])`
 
@@ -406,7 +419,7 @@ it and read its input like any other. `nil` until the parent has been shown.
 | `gravity` | `"bottom_right"` | Which way it grows, same names. |
 | `offset_x`, `offset_y` | `0` | Extra shift. |
 | `grab` | `false` | Take the keyboard and close on a click outside. A grabbing popup replaces its sibling popups. Under a parent that cannot take the keyboard (`keyboard = "none"`), some compositors dismiss it at once. |
-| `coords`, `cursor`, `input`, `click_through` | | As in `window.create`. |
+| `coords`, `cursor`, `input`, `click_through`, `fps`, `redraw_on_motion`, `opaque` | | As in `window.create`. |
 
 Call it from a click handler when using `grab`. The compositor moves or flips a popup
 that would leave the screen.

@@ -192,7 +192,9 @@ input_listeners_init :: () {
             if !win  return;
             win.input.mouse_x = x / 256.0;
             win.input.mouse_y = y / 256.0;
-            window_damaged(win);
+            dragging := false;
+            for win.input.mouse_down  if it  dragging = true;
+            if win.redraw_on_motion || dragging  window_damaged(win);
         }
     };
     pointer_listener.button = (data: *void, self: *wl_pointer, serial: u32, time: u32, button: u32, state: u32) #c_call {

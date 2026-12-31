@@ -32,6 +32,8 @@ local function create_wallpaper_views()
             coords = "pixels",
             namespace = "rikka-wallpaper",
             fps = WALLPAPER_TARGET_FPS,
+            redraw_on_motion = false,
+            opaque = true,
         })
         if wallpaper_window then
             state.views[#state.views + 1] = { win = wallpaper_window }
@@ -93,29 +95,31 @@ end
 
 local function draw_wallpaper_view(view)
     local frame = scene.compute_frame(view.win)
-    if not frame then return end
-    view.win:begin_drawing(1, 1, 1, 1)
+    if not frame then return true end
+    if not view.win:begin_drawing(1, 1, 1, 1) then return false end
     scene.draw_back_layer(frame)
     scene.draw_front_layer(frame)
     view.win:end_drawing()
+    return true
+end
+
+local function draw_wallpaper_views()
+    local all_shown = true
+    for _, view in ipairs(state.views) do
+        all_shown = draw_wallpaper_view(view) and all_shown
+    end
+    -- A wallpaper that could not take a frame is drawn again later.
+    state.wallpaper_need_redraw = not all_shown
 end
 
 function render()
     if lock.is_locked() then
         lock.render()
     elseif popup.is_open() then
-        if state.wallpaper_need_redraw then
-            for _, view in ipairs(state.views) do
-                draw_wallpaper_view(view)
-            end
-            state.wallpaper_need_redraw = false
-        end
+        if state.wallpaper_need_redraw then draw_wallpaper_views() end
         popup.render()
     else
-        for _, view in ipairs(state.views) do
-            draw_wallpaper_view(view)
-        end
-        state.wallpaper_need_redraw = false
+        draw_wallpaper_views()
     end
 end
 

@@ -111,7 +111,7 @@ main :: () {
         if g_error_text.count && !g_ever_had_window && !g_error_window_id error_window_create(L);
         if g_ever_had_window && !window_any_open() break;
 
-        interval: float64 = ifx g_target_fps > 0 then 1.0 / cast(float64) g_target_fps else 0.0;
+        interval := loop_interval();
         frame_due := now >= next_frame && (g_animating || g_redraw) && windows_can_draw();
 
         // update() runs once per frame when animating, and on every wake-up when idle.

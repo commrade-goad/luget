@@ -915,6 +915,8 @@ function M.update(views, delta_time_in_seconds)
             request_redraw()
         end
     end
+    -- The windows do not redraw on pointer motion by themselves.
+    if next_hovered_id ~= state.hovered_region_id then request_redraw() end
     state.hovered_region_id = next_hovered_id
 
     local is_any_hover_easing_active = false

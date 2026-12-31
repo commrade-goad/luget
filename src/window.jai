@@ -76,6 +76,11 @@ CWindow :: struct {
     drawing:      bool;
     on_screen:    bool;      // this frame goes to the surface, not to the scratch one
     missed_frame: bool;      // drawn while the compositor still owed a frame
+
+    fps:              s64 = -1;    // -1 follows window.set_fps, 0 is unlimited
+    next_frame:       float64;     // no frame is shown before this
+    redraw_on_motion: bool = true;
+    opaque:           bool;
 }
 
 g_windows:          [..] *CWindow; // handle = index + 1, null = free slot
@@ -240,8 +245,17 @@ windows_reap :: () {
 }
 
 begin_drawing :: (win: *CWindow) {
-    win.on_screen = surface_ready(win);
+    now := seconds_since_init();
+    ready := surface_ready(win);
+    win.on_screen = ready && window_due(win, now);
+    if ready && !win.on_screen  g_redraw = true; // too early for its fps: again later
+
     if win.on_screen {
+        rate := window_fps(win);
+        if rate > 0 {
+            interval := 1.0 / cast(float64) rate;
+            win.next_frame = min(max(win.next_frame + interval, now), now + interval);
+        }
         surface_bind(win);
         window_damaged_size(win);
     } else {
@@ -600,8 +614,10 @@ parse_keyboard :: (name: string) -> Keyboard_Mode, bool {
 
 window_common_options :: (L: *Lua.lua_State, opts_idx: s32, win: *CWindow) -> bool {
     push_table_field(L, opts_idx, "fps");
-    if Lua.lua_isnumber(L, -1)  g_target_fps = cast(s64) Lua.lua_tointeger(L, -1);
+    if Lua.lua_isnumber(L, -1)  win.fps = max(cast(s64) Lua.lua_tointeger(L, -1), 0);
     Lua.lua_pop(L, 1);
+    win.redraw_on_motion = opt_table_bool(L, opts_idx, "redraw_on_motion", true);
+    win.opaque           = opt_table_bool(L, opts_idx, "opaque", false);
 
     coords_name := opt_table_string(L, opts_idx, "coords", "pixels");
     coords, ok := parse_coord_system(coords_name);
@@ -1230,16 +1246,48 @@ lua_win_get_scale :: (L: *Lua.lua_State) -> s32 #c_call {
 }
 
 // win:begin_drawing(r?, g?, b?, a?)  -- binds window; clears only if color args are provided
+// win:begin_drawing([r, g, b, a]) -> false when what is drawn now will not be shown
 lua_win_begin_drawing :: (L: *Lua.lua_State) -> s32 #c_call {
+    shown: bool;
     push_context {
         win, id := lua_get_window_arg(L, 1);
-        if !win || win.quit return 0;
+        if !win || win.quit { Lua.push_bool(L, false); return 1; }
 
         graphics_end_frame();
         Simp.immediate_flush();
         g_active_window_id = id;
         begin_drawing(win);
         if Lua.lua_gettop(L) >= 2  clear_from_args(L);
+        shown = win.on_screen;
+        Lua.push_bool(L, shown);
+    }
+    return 1;
+}
+
+lua_win_set_fps :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        win, _ := lua_get_window_arg(L, 1);
+        if win {
+            win.fps = ifx Lua.lua_isnumber(L, 2) then max(cast(s64) Lua.lua_tointeger(L, 2), 0) else -1;
+            win.next_frame = 0;
+        }
+    }
+    return 0;
+}
+
+lua_win_get_fps :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        win, _ := lua_get_window_arg(L, 1);
+        if win  Lua.lua_pushinteger(L, window_fps(win));
+        else    Lua.lua_pushnil(L);
+    }
+    return 1;
+}
+
+lua_win_set_redraw_on_motion :: (L: *Lua.lua_State) -> s32 #c_call {
+    push_context {
+        win, _ := lua_get_window_arg(L, 1);
+        if win  win.redraw_on_motion = Lua.lua_toboolean(L, 2) != 0;
     }
     return 0;
 }
@@ -1502,6 +1550,9 @@ register_window_metatable :: (L: *Lua.lua_State) {
         .{ "set_click_through", lua_win_set_click_through },
         .{ "is_input_enabled", lua_win_is_input_enabled },
         .{ "set_cursor", lua_win_set_cursor },
+        .{ "set_fps", lua_win_set_fps },
+        .{ "get_fps", lua_win_get_fps },
+        .{ "set_redraw_on_motion", lua_win_set_redraw_on_motion },
         .{ "set_keyboard", lua_win_set_keyboard },
         .{ "set_focusable", lua_win_set_focusable },
         .{ "is_focusable", lua_win_is_focusable },

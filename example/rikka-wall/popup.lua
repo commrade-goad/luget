@@ -44,10 +44,12 @@ end
 
 local function draw_popup_view(view)
     local target_window = view.win
+    if not target_window:begin_drawing(0, 0, 0, 0) then return end
     local frame = widgets.begin_frame(view)
-    if not frame then return end
-
-    target_window:begin_drawing(0, 0, 0, 0)
+    if not frame then
+        target_window:end_drawing()
+        return
+    end
     if state.vignette_shader_handle then
         shader.use(state.vignette_shader_handle)
         draw.shader_rect(0, 0, frame.window_width_in_pixels, frame.window_height_in_pixels)
@@ -98,6 +100,7 @@ local function create_popup_views()
             keyboard = "exclusive",
             coords = "pixels",
             namespace = "rikka-popup",
+            redraw_on_motion = false,
         })
         if popup_window then
             popup_window:set_cursor("default")
