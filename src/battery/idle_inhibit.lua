@@ -1,6 +1,7 @@
 local dbus = require("dbus")
 
 local M = {}
+local opts = {}
 
 local bus
 local inhibitors = {}   -- cookie -> record
@@ -22,7 +23,7 @@ end
 local function changed()
     local now_active = active()
     idle.set_inhibit(now_active)
-    if opts.on_change then opts.on_change(now_active, M.list()) end
+    if opts and opts.on_change then opts.on_change(now_active, M.list()) end
     if window and window.request_redraw then window.request_redraw() end
 end
 
