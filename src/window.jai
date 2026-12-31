@@ -219,16 +219,18 @@ windows_reap :: () {
         if !win  continue;
         if win.quit { if win.surface  window_unmap(win); continue; }
 
-        if win.surface && win.surface.closed {
+        surface_output_lost := win.surface && win.surface.output_id && !output_by_id(win.surface.output_id);
+        if win.surface && (win.surface.closed || surface_output_lost) {
             output_id := win.surface.output_id;
+            was_closed := win.surface.closed;
             window_unmap(win);
             // The close may come before the news that its monitor is gone.
-            wl_display_roundtrip(app.display);
-            if !output_id || output_by_id(output_id) {
-                win.quit = true;
-                continue;
-            }
-            win.closed_on = output_id;
+            if was_closed wl_display_roundtrip(app.display);
+            // A compositor can close a layer surface without removing its output (for example
+            // while switching VTs). Keep the window and recreate its surface in that case.
+            if output_id && !output_by_id(output_id) win.closed_on = output_id;
+            else                                  win.closed_on = 0;
+            if win.is_lock && output_id && !output_by_id(output_id) win.quit = true;
         }
         // Lock surfaces get no `closed`; they just lose their monitor. The script makes new ones.
         if win.is_lock {
@@ -238,7 +240,9 @@ windows_reap :: () {
             }
             continue;
         }
-        if !win.surface && !win.hidden && !win.parent && !output_by_id(win.closed_on) {
+        output_available := app.outputs.count > 0;
+        if win.monitor_name.count output_available = output_by_name(win.monitor_name) != null;
+        if !win.surface && !win.hidden && !win.parent && (!win.closed_on || output_available) {
             if window_map(win)  win.closed_on = 0;
         }
     }

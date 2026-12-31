@@ -276,8 +276,9 @@ A bar:
 window.create({ anchor = { "top", "left", "right" }, h = 32, exclusive = true })
 ```
 
-A layer window whose monitor is unplugged comes back when the monitor does. One the
-compositor closes for another reason stays closed (`win:is_open()` is `false`).
+A layer window whose monitor is unplugged comes back when that monitor returns. If the
+compositor closes a layer surface while its output remains available, luget recreates the
+surface and keeps the window open. Calling `win:close()` closes it permanently.
 
 ### `window.create_mirror(opts?) -> { win, ... } | nil`
 

@@ -20,9 +20,12 @@ wallpaper_state = wallpaper_state or {
 local state = wallpaper_state
 
 local function create_wallpaper_views()
+    local monitors = monitor.get_all()
+    if #monitors == 0 then return end
+
     for _, view in ipairs(state.views) do view.win:destroy() end
     state.views = {}
-    for _, monitor_info in ipairs(monitor.get_all()) do
+    for _, monitor_info in ipairs(monitors) do
         local wallpaper_window = window.create({
             monitor = monitor_info.name,
             layer = "background",

@@ -61,11 +61,13 @@ main :: () {
     next_frame    := last_update;
     last_poll     := last_update;
     fallback_poll := !watch_available(); // no inotify: look at the files every so often
+    connection_lost := false;
 
     while !g_app_quit {
         now := seconds_since_init();
         if !loop_wait(loop_timeout(now, next_frame, fallback_poll)) {
             log_error("Lost the connection to the compositor.\n");
+            connection_lost = true;
             break;
         }
         now = seconds_since_init();
@@ -152,6 +154,7 @@ main :: () {
         free(r.path);
     }
     array_reset(*g_required_files);
+    if connection_lost exit(1);
 }
 
 windows_have_input_edges :: () -> bool {

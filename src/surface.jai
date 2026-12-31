@@ -39,7 +39,10 @@ surface_create_layer :: (win: *CWindow) -> bool {
     surface.height = win.want_h;
 
     wl_output_proxy: *wl_output;
-    if output  wl_output_proxy = output.wl;
+    if output {
+        wl_output_proxy = output.wl;
+        surface.output_id = output.id;
+    }
     surface.layer = zwlr_layer_shell_v1_get_layer_surface(app.layer_shell, surface.wl, wl_output_proxy, win.layer, temp_c_string(win.namespace));
     zwlr_layer_surface_v1_add_listener(surface.layer, *layer_listener, win);
     win.surface = surface;
