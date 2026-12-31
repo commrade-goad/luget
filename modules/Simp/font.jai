@@ -395,7 +395,12 @@ load_font_part_2 :: (result: *Dynamic_Font, pixel_height: int) {
     result.character_height = pixel_height;
 
     y_scale_font_to_pixels := face.size.metrics.y_scale/(64.0*65536.0);
-    result.default_line_spacing = cast(int) floor(y_scale_font_to_pixels * face.height + 0.5);
+    // luget: line height, ascent and descent as the Jai distribution's Simp reports them, which scripts
+    // are written against. A line is placed by the font's ascent, not by the height of a capital.
+    metrics := face.size.metrics;
+    result.default_line_spacing = cast(int) ((metrics.height + 63) / 64);
+    result.typical_ascender     = cast(int) (metrics.ascender / 64);
+    result.typical_descender    = cast(int) (-metrics.descender / 64);
     result.max_ascender  = cast(int) floor(y_scale_font_to_pixels * face.bbox.yMax + 0.5);  // Is this stuff different from FT_ROUND?
     result.max_descender = cast(int) floor(y_scale_font_to_pixels * face.bbox.yMin + 0.5);
 
@@ -415,18 +420,6 @@ load_font_part_2 :: (result: *Dynamic_Font, pixel_height: int) {
         FT_Load_Glyph(face, glyph_index, FT_LOAD_DEFAULT);
         result.em_width  = FT_ROUND(face.glyph.metrics.width);
         result.x_advance = FT_ROUND(face.glyph.metrics.horiAdvance);
-    }
-
-    glyph_index  = FT_Get_Char_Index(face, #char "T");
-    if glyph_index {
-        FT_Load_Glyph(face, glyph_index, FT_LOAD_DEFAULT);
-        result.typical_ascender = FT_ROUND(face.glyph.metrics.horiBearingY);
-    }
-
-    glyph_index  = FT_Get_Char_Index(face, #char "g");
-    if glyph_index {
-        FT_Load_Glyph(face, glyph_index, FT_LOAD_DEFAULT);
-        result.typical_descender = FT_ROUND(face.glyph.metrics.horiBearingY - face.glyph.metrics.height);
     }
 
     error := FT_Select_Charmap(face, .UNICODE);

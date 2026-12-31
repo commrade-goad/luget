@@ -150,6 +150,11 @@ loop_timeout :: (now: float64, next_frame: float64, fallback_poll: bool) -> floa
 }
 
 windows_can_draw :: () -> bool {
+    // The window in use is on screen, so its frame callback is coming: wait for it. Drawing now,
+    // because some other (idle, or covered) window is ready, would throw that window's frame away.
+    for g_windows if it && !it.quit && (it.input.hovered || it.input.focused) {
+        if it.surface && it.surface.callback return false;
+    }
     any := false;
     for g_windows if it && !it.quit {
         if surface_ready(it) return true;

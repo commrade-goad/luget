@@ -33,8 +33,8 @@ local TRAY_ICON_SIZE_AT_REFERENCE = 28
 local CLOCK_FONT_SIZE_AT_REFERENCE = 300
 local DATE_FONT_SIZE_AT_REFERENCE = 54
 local BATTERY_FONT_SIZE_AT_REFERENCE = 24
-local CLOCK_TO_DATE_GAP_AT_REFERENCE = 40
-local DATE_TO_BATTERY_GAP_AT_REFERENCE = 4
+local CLOCK_TO_DATE_GAP_AT_REFERENCE = 18
+local DATE_TO_BATTERY_GAP_AT_REFERENCE = 6
 
 scene_resource_state = scene_resource_state or {
     loaded_fonts_by_key = {},
@@ -98,6 +98,8 @@ function M.load()
         resources.wallpaper_height_in_pixels = 0
     end
     resources.subject_shadow_shader_handle = shader.load(SHADOW_SHADER_PATH)
+    for _, shadow in pairs(resources.shadow_buffers or {}) do buffer.destroy(shadow) end
+    resources.shadow_buffers = {}
 end
 
 function M.compute_frame(target_window)
@@ -143,7 +145,7 @@ function M.compute_frame(target_window)
 
     local tray_row_y = top_edge_margin + top_bar_height + M.round_to_nearest_pixel(TOP_BAR_TO_TRAY_GAP_AT_REFERENCE * ui_scale_factor)
     local tray_icon_size = M.round_to_nearest_pixel(TRAY_ICON_SIZE_AT_REFERENCE * ui_scale_factor)
-    local clock_top_y = tray_row_y + tray_icon_size + 50
+    local clock_top_y = tray_row_y
 
     return {
         window_width_in_pixels = window_width_in_pixels,
@@ -179,18 +181,40 @@ local function format_battery_status_text()
     return status_prefix .. tostring(M.round_to_nearest_pixel(battery_info.percent)) .. "%"
 end
 
+-- The shadow is a 32-sample blur over the whole picture, too slow to redo on every frame, so it is
+-- rendered once per window size.
+local function shadow_buffer(frame)
+    local shadow_shader = resources.subject_shadow_shader_handle
+    if not frame.has_valid_wallpaper or not shadow_shader then return nil end
+
+    local width, height = frame.window_width_in_pixels, frame.window_height_in_pixels
+    local key = width .. "x" .. height
+    local cached = resources.shadow_buffers[key]
+    if cached then return cached end
+
+    local shadow = buffer.create(width, height)
+    if not shadow then return nil end
+    buffer.begin(shadow)
+    shader.use(shadow_shader)
+    shader.set_texture(shadow_shader, "tex", resources.wallpaper_image_handle, 0)
+    shader.set_float(shadow_shader, "radius_px", SHADOW_BLUR_RADIUS_IN_PIXELS)
+    draw.shader_rect(
+        frame.wallpaper_draw_x,
+        frame.wallpaper_draw_y,
+        frame.wallpaper_draw_width,
+        frame.wallpaper_draw_height
+    )
+    shader.reset()
+    buffer.finish()
+
+    resources.shadow_buffers[key] = shadow
+    return shadow
+end
+
 function M.draw_back_layer(frame)
-    if frame.has_valid_wallpaper and resources.subject_shadow_shader_handle then
-        shader.use(resources.subject_shadow_shader_handle)
-        shader.set_texture(resources.subject_shadow_shader_handle, "tex", resources.wallpaper_image_handle, 0)
-        shader.set_float(resources.subject_shadow_shader_handle, "radius_px", SHADOW_BLUR_RADIUS_IN_PIXELS)
-        draw.shader_rect(
-            frame.wallpaper_draw_x,
-            frame.wallpaper_draw_y,
-            frame.wallpaper_draw_width,
-            frame.wallpaper_draw_height
-        )
-        shader.reset()
+    local shadow = shadow_buffer(frame)
+    if shadow then
+        buffer.draw(shadow, 0, 0, frame.window_width_in_pixels, frame.window_height_in_pixels)
     end
 
     local ui_scale_factor = frame.ui_scale_factor
